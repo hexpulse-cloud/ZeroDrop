@@ -1,0 +1,14 @@
+services:
+  zerodrop:
+    build: .
+    container_name: zerodrop-gateway
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - zerodrop_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  zerodrop_data:
