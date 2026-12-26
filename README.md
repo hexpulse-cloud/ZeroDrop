@@ -118,7 +118,7 @@ ZeroDrop/
 ├── static/
 │   └── index.html           # Live monitoring dashboard
 ├── tests/
-│   └── demo_stress_test.py  # Automated traffic & failover test script
+│   └── stress_test.py  # Automated traffic & failover test script
 ├── .env.example             # Environment variable template
 ├── requirements.txt
 └── README.md
@@ -129,11 +129,11 @@ ZeroDrop/
 ## Development Roadmap
 
 - [x] **Phase 0:** Architecture design, flowchart, and repository setup
-- [x] **Phase 1:** Core FastAPI reverseproxyy, SQLite key store, and `429` failover
+- [x] **Phase 1:** Core FastAPI reverse proxy, SQLite key store, and `429` failover
 - [x] **Phase 2:** Proactive sliding-window rotation, header inspection, and Fernet encryption
 - [x] **Phase 3:** WebSocket real-time telemetry dashboard
 - [x] **Phase 4:** Semantic response caching with local embeddings
-- [ ] **Phase 5:** Multi-provider failover (Gemini → Groq), stress-test suite, and Docker packaging
+- [x] **Phase 5:** Multi-provider failover (Gemini → Groq), stress-test suite, and Docker packaging
 
 ---
 
