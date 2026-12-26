@@ -5,8 +5,10 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.cache import SemanticCache
 from app.database import init_db, sync_keys_from_env, log_request, get_connection
 from app.rotator import ProactiveRotator
 
@@ -18,19 +20,27 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 RPM_LIMIT = int(os.getenv("RPM_LIMIT", "5"))
 GROQ_RPM_LIMIT = int(os.getenv("GROQ_RPM_LIMIT", "30"))
 SAFETY_BUFFER = int(os.getenv("SAFETY_BUFFER", "1"))
+CACHE_THRESHOLD = float(os.getenv("CACHE_THRESHOLD", "0.72"))
 
 GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEYS", "").split(",") if k.strip()]
 GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
 
-app = FastAPI(title="ZeroDrop API Gateway", version="1.1.0")
+STATIC_DIR = Path(__file__).parent / "static"
+
+app = FastAPI(title="ZeroDrop API Gateway", version="1.2.0")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
 rotator = ProactiveRotator(safety_buffer=SAFETY_BUFFER)
+semantic_cache: SemanticCache | None = None
 
 
 @app.on_event("startup")
 def startup_event():
+    global semantic_cache
     init_db()
     sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
     sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
+    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
 
 
 class AskRequest(BaseModel):
@@ -39,7 +49,7 @@ class AskRequest(BaseModel):
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    html_path = Path(__file__).parent / "static" / "index.html"
+    html_path = STATIC_DIR / "index.html"
     if html_path.exists():
         return html_path.read_text(encoding="utf-8")
     return "<h2>ZeroDrop API Gateway is online. Visit <a href='/docs'>/docs</a>.</h2>"
@@ -85,6 +95,20 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
     if x_proxy_key != PROXY_MASTER_KEY:
         raise HTTPException(status_code=401, detail="Invalid X-Proxy-Key")
 
+    if semantic_cache is not None:
+        cache_start = time.perf_counter()
+        hit = semantic_cache.lookup(payload.prompt)
+        if hit:
+            latency_ms = int((time.perf_counter() - cache_start) * 1000)
+            log_request("Semantic-Cache", 200, latency_ms, "CACHE_HIT")
+            return {
+                "provider": "CACHE",
+                "routed_key": "Semantic-Cache",
+                "similarity": hit["similarity"],
+                "latency_ms": latency_ms,
+                "response": hit["response"],
+            }
+
     max_attempts = max(1, len(GEMINI_KEYS) + len(GROQ_KEYS))
 
     async with httpx.AsyncClient(timeout=30.0) as client:
@@ -129,6 +153,8 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
                     if provider == "gemini"
                     else data["choices"][0]["message"]["content"]
                 )
+                if semantic_cache is not None:
+                    semantic_cache.store(payload.prompt, text)
                 return {
                     "provider": provider.upper(),
                     "routed_key": key_info["label"],

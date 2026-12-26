@@ -60,9 +60,10 @@ class ProactiveRotator:
             if not row:
                 return
 
-            new_count = row["requests_in_window"] + 1
-            safe_threshold = max(1, row["rpm_limit"] - self.safety_buffer)
             window_start = row["window_start"] if row["window_start"] > 0 else now
+            base_count = 0 if (now - window_start >= 60) else row["requests_in_window"]
+            new_count = base_count + 1
+            safe_threshold = max(1, row["rpm_limit"] - self.safety_buffer)
             cooldown_until = now + self.cooldown_seconds if new_count >= safe_threshold else 0
 
             conn.execute(
@@ -75,7 +76,7 @@ class ProactiveRotator:
                     last_used = ?
                 WHERE id = ?
                 """,
-                (new_count, window_start, cooldown_until, cooldown_until, now, key_id),
+                (new_count, now if (now - window_start >= 60) else window_start, cooldown_until, cooldown_until, now, key_id),
             )
 
     def mark_rate_limited(self, key_id: int) -> None:
@@ -97,7 +98,14 @@ class ProactiveRotator:
                 """
             ).fetchall()
             for row in rows:
+                safe_threshold = max(1, row["rpm_limit"] - self.safety_buffer)
+                window_expired = (now - row["window_start"] >= 60) if row["window_start"] > 0 else True
+                active_rpm = 0 if window_expired else row["requests_in_window"]
+
                 remaining_cd = max(0, int(row["cooldown_until"] - now))
+                if remaining_cd == 0 and active_rpm >= safe_threshold:
+                    remaining_cd = self.cooldown_seconds
+
                 plain_key = decrypt_key(row["api_key"])
                 masked = f"{plain_key[:4]}••••{plain_key[-4:]}" if len(plain_key) > 8 else "••••"
                 status_list.append(
@@ -107,7 +115,7 @@ class ProactiveRotator:
                         "key_masked": masked,
                         "status": "COOLDOWN" if remaining_cd > 0 else "ACTIVE",
                         "cooldown_remaining_sec": remaining_cd,
-                        "requests_in_window": row["requests_in_window"],
+                        "requests_in_window": active_rpm,
                         "rpm_limit": row["rpm_limit"],
                         "total_requests": row["total_requests"],
                     }
