@@ -1,6 +1,7 @@
 import sqlite3
 import time
 from pathlib import Path
+from app.security import encrypt_key, hash_key
 
 DB_PATH = Path("zerodrop.db")
 
@@ -19,7 +20,8 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 label TEXT NOT NULL,
                 provider TEXT NOT NULL DEFAULT 'gemini',
-                api_key TEXT NOT NULL UNIQUE,
+                key_hash TEXT NOT NULL UNIQUE,
+                api_key TEXT NOT NULL,
                 rpm_limit INTEGER DEFAULT 5,
                 requests_in_window INTEGER DEFAULT 0,
                 window_start REAL DEFAULT 0,
@@ -53,10 +55,10 @@ def sync_keys_from_env(keys: list[str], provider: str, rpm_limit: int) -> None:
             label = f"{prefix}-{idx}"
             conn.execute(
                 """
-                INSERT OR IGNORE INTO api_keys (label, provider, api_key, rpm_limit)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO api_keys (label, provider, key_hash, api_key, rpm_limit)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (label, provider, clean_key, rpm_limit),
+                (label, provider, hash_key(clean_key), encrypt_key(clean_key), rpm_limit),
             )
 
 

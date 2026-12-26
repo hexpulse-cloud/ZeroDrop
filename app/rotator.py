@@ -1,6 +1,7 @@
 import time
 from typing import Optional
 from app.database import get_connection
+from app.security import decrypt_key
 
 
 class ProactiveRotator:
@@ -43,7 +44,9 @@ class ProactiveRotator:
                     )
                     continue
 
-                return dict(row)
+                key_data = dict(row)
+                key_data["api_key"] = decrypt_key(row["api_key"])
+                return key_data
 
         return None
 
@@ -95,7 +98,8 @@ class ProactiveRotator:
             ).fetchall()
             for row in rows:
                 remaining_cd = max(0, int(row["cooldown_until"] - now))
-                masked = f"{row['api_key'][:4]}••••{row['api_key'][-4:]}" if len(row["api_key"]) > 8 else "••••"
+                plain_key = decrypt_key(row["api_key"])
+                masked = f"{plain_key[:4]}••••{plain_key[-4:]}" if len(plain_key) > 8 else "••••"
                 status_list.append(
                     {
                         "label": row["label"],
