@@ -8,6 +8,33 @@
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---
+## Screenshots
+
+### 1. Project Overview & Showcase
+![ZeroDrop Showcase Banner](banner.png)
+
+**ZeroDrop** is a self-healing, multi-provider API gateway built to eliminate `429 Too Many Requests` downtime for AI and LLM applications. It combines proactive key rotation, semantic response caching, multi-provider failover, and Fernet encryption inside a lightweight asynchronous FastAPI proxy.
+
+---
+
+### 2. Live Telemetry Dashboard
+![Live Telemetry Dashboard](dashboard.png)
+
+The real-time WebSocket-powered telemetry dashboard monitors gateway health at a glance. It tracks **Total Requests**, **429 Errors (0)**, **Cache Hit Rate**, and **Average Latency**, alongside a live RPM & Proactive Swap graph and status cards for every active, cooling-down, and standby API key.
+
+---
+
+### 3. Semantic Cache & Live Routing Logs
+![Semantic Cache & Event Stream](logs.png)
+
+Powered by local `all-MiniLM-L6-v2` embeddings with a `0.90` cosine similarity threshold, the semantic cache answers repeated or rephrased prompts in milliseconds with **zero API quota used**. The live event stream logs every cache hit, proactive key swap, upstream `200 OK` response, and automatic failover in real time.
+
+---
+
+### 4. Encrypted Key Vault & Rate Limits
+![Encrypted Key Vault](vault.png)
+
+All stored API keys are encrypted at rest using **Fernet AES-128** and masked in the UI and logs. From the Key Vault, you can manage multi-provider keys (Gemini, Groq, OpenRouter), monitor per-key RPM usage and cooldown timers, and configure the **Proactive Safety Buffer** threshold and automatic failover chain.
 
 ## Overview
 
