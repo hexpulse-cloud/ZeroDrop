@@ -1,0 +1,111 @@
+import time
+from typing import Optional
+from app.database import get_connection
+
+
+class ProactiveRotator:
+    def __init__(self, safety_buffer: int = 1, cooldown_seconds: int = 60):
+        self.safety_buffer = safety_buffer
+        self.cooldown_seconds = cooldown_seconds
+
+    def get_active_key(self) -> Optional[dict]:
+        now = time.time()
+        with get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM api_keys
+                ORDER BY CASE WHEN provider = 'gemini' THEN 0 ELSE 1 END, id ASC
+                """
+            ).fetchall()
+
+            for row in rows:
+                key_id = row["id"]
+                window_start = row["window_start"]
+                req_count = row["requests_in_window"]
+                cooldown_until = row["cooldown_until"]
+                safe_threshold = max(1, row["rpm_limit"] - self.safety_buffer)
+
+                if now - window_start >= 60:
+                    req_count = 0
+                    window_start = now
+                    conn.execute(
+                        "UPDATE api_keys SET requests_in_window = 0, window_start = ? WHERE id = ?",
+                        (window_start, key_id),
+                    )
+
+                if cooldown_until > now:
+                    continue
+
+                if req_count >= safe_threshold:
+                    conn.execute(
+                        "UPDATE api_keys SET cooldown_until = ? WHERE id = ?",
+                        (now + self.cooldown_seconds, key_id),
+                    )
+                    continue
+
+                return dict(row)
+
+        return None
+
+    def record_usage(self, key_id: int) -> None:
+        now = time.time()
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT requests_in_window, window_start, rpm_limit FROM api_keys WHERE id = ?",
+                (key_id,),
+            ).fetchone()
+            if not row:
+                return
+
+            new_count = row["requests_in_window"] + 1
+            safe_threshold = max(1, row["rpm_limit"] - self.safety_buffer)
+            window_start = row["window_start"] if row["window_start"] > 0 else now
+            cooldown_until = now + self.cooldown_seconds if new_count >= safe_threshold else 0
+
+            conn.execute(
+                """
+                UPDATE api_keys
+                SET requests_in_window = ?,
+                    window_start = ?,
+                    cooldown_until = CASE WHEN ? > 0 THEN ? ELSE cooldown_until END,
+                    total_requests = total_requests + 1,
+                    last_used = ?
+                WHERE id = ?
+                """,
+                (new_count, window_start, cooldown_until, cooldown_until, now, key_id),
+            )
+
+    def mark_rate_limited(self, key_id: int) -> None:
+        now = time.time()
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE api_keys SET cooldown_until = ? WHERE id = ?",
+                (now + self.cooldown_seconds, key_id),
+            )
+
+    def get_pool_status(self) -> list[dict]:
+        now = time.time()
+        status_list = []
+        with get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM api_keys
+                ORDER BY CASE WHEN provider = 'gemini' THEN 0 ELSE 1 END, id ASC
+                """
+            ).fetchall()
+            for row in rows:
+                remaining_cd = max(0, int(row["cooldown_until"] - now))
+                masked = f"{row['api_key'][:4]}••••{row['api_key'][-4:]}" if len(row["api_key"]) > 8 else "••••"
+                status_list.append(
+                    {
+                        "label": row["label"],
+                        "provider": row["provider"].upper(),
+                        "key_masked": masked,
+                        "status": "COOLDOWN" if remaining_cd > 0 else "ACTIVE",
+                        "cooldown_remaining_sec": remaining_cd,
+                        "requests_in_window": row["requests_in_window"],
+                        "rpm_limit": row["rpm_limit"],
+                        "total_requests": row["total_requests"],
+                    }
+                )
+        return status_list
