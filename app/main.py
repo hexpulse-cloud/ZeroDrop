@@ -1,9 +1,10 @@
+import asyncio
 import os
 import time
 from pathlib import Path
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -27,36 +28,40 @@ GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.s
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="ZeroDrop API Gateway", version="1.2.0")
+app = FastAPI(title="ZeroDrop API Gateway", version="1.3.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 rotator = ProactiveRotator(safety_buffer=SAFETY_BUFFER)
 semantic_cache: SemanticCache | None = None
 
 
-@app.on_event("startup")
-def startup_event():
-    global semantic_cache
-    init_db()
-    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
-    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
-    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+class TelemetryManager:
+    def __init__(self):
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, payload: dict):
+        stale: list[WebSocket] = []
+        for ws in list(self.active_connections):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.disconnect(ws)
 
 
-class AskRequest(BaseModel):
-    prompt: str
+ws_manager = TelemetryManager()
 
 
-@app.get("/", response_class=HTMLResponse)
-def dashboard():
-    html_path = STATIC_DIR / "index.html"
-    if html_path.exists():
-        return html_path.read_text(encoding="utf-8")
-    return "<h2>ZeroDrop API Gateway is online. Visit <a href='/docs'>/docs</a>.</h2>"
-
-
-@app.get("/api/telemetry")
-def telemetry():
+def build_telemetry_payload() -> dict:
     keys = rotator.get_pool_status()
     active_keys = sum(1 for k in keys if k["status"] == "ACTIVE")
 
@@ -85,6 +90,45 @@ def telemetry():
     }
 
 
+@app.on_event("startup")
+def startup_event():
+    global semantic_cache
+    init_db()
+    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
+    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
+    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+
+
+class AskRequest(BaseModel):
+    prompt: str
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+    html_path = STATIC_DIR / "index.html"
+    if html_path.exists():
+        return html_path.read_text(encoding="utf-8")
+    return "<h2>ZeroDrop API Gateway is online. Visit <a href='/docs'>/docs</a>.</h2>"
+
+
+@app.get("/api/telemetry")
+def telemetry():
+    return build_telemetry_payload()
+
+
+@app.websocket("/ws/telemetry")
+async def telemetry_websocket(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            await websocket.send_json(build_telemetry_payload())
+            await asyncio.sleep(1)
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+
+
 @app.get("/status")
 def status():
     return {"models": {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL}, "keys": rotator.get_pool_status()}
@@ -101,6 +145,7 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
         if hit:
             latency_ms = int((time.perf_counter() - cache_start) * 1000)
             log_request("Semantic-Cache", 200, latency_ms, "CACHE_HIT")
+            await ws_manager.broadcast(build_telemetry_payload())
             return {
                 "provider": "CACHE",
                 "routed_key": "Semantic-Cache",
@@ -147,6 +192,7 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
                 rotator.record_usage(key_info["id"])
                 event = "200_OK" if provider == "gemini" else "FAILOVER_GROQ"
                 log_request(key_info["label"], 200, latency_ms, event)
+                await ws_manager.broadcast(build_telemetry_payload())
                 data = response.json()
                 text = (
                     data["candidates"][0]["content"]["parts"][0]["text"]
@@ -165,9 +211,11 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
             if response.status_code == 429:
                 rotator.mark_rate_limited(key_info["id"])
                 log_request(key_info["label"], 429, latency_ms, "RATE_LIMIT_SWAP")
+                await ws_manager.broadcast(build_telemetry_payload())
                 continue
 
             log_request(key_info["label"], response.status_code, latency_ms, "UPSTREAM_ERROR")
+            await ws_manager.broadcast(build_telemetry_payload())
             raise HTTPException(status_code=response.status_code, detail=response.text)
 
     raise HTTPException(status_code=503, detail="All keys exhausted on this request.")

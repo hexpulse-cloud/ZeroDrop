@@ -34,8 +34,8 @@
     </div>
 
     <div class="flex items-center gap-3">
-      <span id="ws-badge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-        <span class="w-2 h-2 rounded-full bg-emerald-400"></span> LIVE CONNECTED · 1s
+      <span id="ws-badge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
+        <span class="w-2 h-2 rounded-full bg-amber-400"></span> CONNECTING...
       </span>
       <button onclick="testGateway()" id="test-btn" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition flex items-center gap-1.5 cursor-pointer">
         <span>⚡ Test Gateway</span>
@@ -248,104 +248,119 @@
       }
     });
 
-    // Fetch Live Telemetry every 1 second
-    async function fetchTelemetry() {
-      try {
-        const res = await fetch('/api/telemetry');
-        const data = await res.json();
+    function renderTelemetry(data) {
+      // Update KPIs
+      document.getElementById('kpi-total').textContent = data.stats.total_requests;
+      document.getElementById('kpi-429').textContent = data.stats.errors_429;
+      document.getElementById('kpi-active').textContent = `${data.stats.active_keys} / ${data.keys.length}`;
+      document.getElementById('kpi-model').textContent = `Model: ${data.model}`;
+      document.getElementById('kpi-latency').textContent = `${data.stats.avg_latency_ms}ms`;
 
-        // Update KPIs
-        document.getElementById('kpi-total').textContent = data.stats.total_requests;
-        document.getElementById('kpi-429').textContent = data.stats.errors_429;
-        document.getElementById('kpi-active').textContent = `${data.stats.active_keys} / ${data.keys.length}`;
-        document.getElementById('kpi-model').textContent = `Model: ${data.model}`;
-        document.getElementById('kpi-latency').textContent = `${data.stats.avg_latency_ms}ms`;
+      // Update Chart
+      const nowLabel = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const activeReqs = data.keys.reduce((sum, k) => sum + k.requests_in_window, 0);
+      const coolingKeys = data.keys.filter(k => k.status === 'COOLDOWN').length;
 
-        // Update Chart
-        const nowLabel = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        const activeReqs = data.keys.reduce((sum, k) => sum + k.requests_in_window, 0);
-        const coolingKeys = data.keys.filter(k => k.status === 'COOLDOWN').length;
-
-        if (chart.data.labels.length > 20) {
-          chart.data.labels.shift();
-          chart.data.datasets[0].data.shift();
-          chart.data.datasets[1].data.shift();
-        }
-        chart.data.labels.push(nowLabel);
-        chart.data.datasets[0].data.push(activeReqs);
-        chart.data.datasets[1].data.push(coolingKeys);
-        chart.update('none');
-
-        // Render Overview Key Cards
-        document.getElementById('overview-key-cards').innerHTML = data.keys.map(k => {
-          const pct = Math.min(100, Math.round((k.requests_in_window / k.rpm_limit) * 100));
-          const isCooldown = k.status === 'COOLDOWN';
-          const badgeClass = isCooldown
-            ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
-            : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
-          const barColor = isCooldown ? 'bg-amber-400' : 'bg-emerald-400';
-          const badgeText = isCooldown ? `⏱ COOLDOWN ${k.cooldown_remaining_sec}s` : '● ACTIVE';
-
-          return `
-            <div class="card p-5 space-y-3">
-              <div class="flex items-start justify-between">
-                <div>
-                  <h4 class="font-semibold text-white text-sm">${k.label}</h4>
-                  <p class="text-xs text-slate-400 font-mono">${k.key_masked}</p>
-                </div>
-                <span class="px-2.5 py-0.5 rounded-full text-xs font-medium border ${badgeClass}">${badgeText}</span>
-              </div>
-              <div>
-                <div class="flex justify-between text-xs mb-1.5">
-                  <span class="text-slate-300">${k.requests_in_window}/${k.rpm_limit} RPM</span>
-                  <span class="${isCooldown ? 'text-amber-400' : 'text-emerald-400'}">${pct}%</span>
-                </div>
-                <div class="w-full bg-slate-800 rounded-full h-1.5">
-                  <div class="${barColor} h-1.5 rounded-full transition-all duration-300" style="width: ${pct}%"></div>
-                </div>
-              </div>
-              <p class="text-xs text-slate-500">Total Requests: ${k.total_requests} · Sliding-window active</p>
-            </div>
-          `;
-        }).join('');
-
-        // Render Key Vault Table
-        document.getElementById('vault-table-body').innerHTML = data.keys.map(k => {
-          const isCooldown = k.status === 'COOLDOWN';
-          const badge = isCooldown
-            ? `<span class="px-2.5 py-1 rounded-full text-xs bg-amber-500/15 text-amber-400 border border-amber-500/30">⏱ COOLDOWN ${k.cooldown_remaining_sec}s</span>`
-            : `<span class="px-2.5 py-1 rounded-full text-xs bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">● ACTIVE</span>`;
-          return `
-            <tr class="hover:bg-slate-800/30">
-              <td class="px-5 py-3.5 font-medium text-white">${k.label}</td>
-              <td class="px-5 py-3.5 font-mono text-slate-400">${k.key_masked}</td>
-              <td class="px-5 py-3.5 text-slate-300">${k.requests_in_window} / ${k.rpm_limit} RPM</td>
-              <td class="px-5 py-3.5">${badge}</td>
-              <td class="px-5 py-3.5 text-slate-300">${k.total_requests}</td>
-            </tr>
-          `;
-        }).join('');
-
-        // Render Live Routing Logs
-        document.getElementById('logs-table-body').innerHTML = data.logs.map(l => {
-          const ts = new Date(l.timestamp * 1000).toLocaleTimeString([], { hour12: false });
-          const evBadge = l.event_type === '200_OK'
-            ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-            : 'bg-rose-500/15 text-rose-400 border-rose-500/30';
-          return `
-            <tr class="hover:bg-slate-800/30">
-              <td class="px-5 py-3 text-slate-400">${ts}</td>
-              <td class="px-5 py-3"><span class="px-2 py-0.5 rounded border ${evBadge}">[${l.event_type}]</span></td>
-              <td class="px-5 py-3 text-white">${l.key_label}</td>
-              <td class="px-5 py-3 text-slate-300">${l.status_code}</td>
-              <td class="px-5 py-3 text-cyan-400">${l.latency_ms}ms</td>
-            </tr>
-          `;
-        }).join('');
-
-      } catch (err) {
-        console.error('Telemetry error:', err);
+      if (chart.data.labels.length > 20) {
+        chart.data.labels.shift();
+        chart.data.datasets[0].data.shift();
+        chart.data.datasets[1].data.shift();
       }
+      chart.data.labels.push(nowLabel);
+      chart.data.datasets[0].data.push(activeReqs);
+      chart.data.datasets[1].data.push(coolingKeys);
+      chart.update('none');
+
+      // Render Overview Key Cards
+      document.getElementById('overview-key-cards').innerHTML = data.keys.map(k => {
+        const pct = Math.min(100, Math.round((k.requests_in_window / k.rpm_limit) * 100));
+        const isCooldown = k.status === 'COOLDOWN';
+        const badgeClass = isCooldown
+          ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+          : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
+        const barColor = isCooldown ? 'bg-amber-400' : 'bg-emerald-400';
+        const badgeText = isCooldown ? `⏱ COOLDOWN ${k.cooldown_remaining_sec}s` : '● ACTIVE';
+
+        return `
+          <div class="card p-5 space-y-3">
+            <div class="flex items-start justify-between">
+              <div>
+                <h4 class="font-semibold text-white text-sm">${k.label}</h4>
+                <p class="text-xs text-slate-400 font-mono">${k.key_masked}</p>
+              </div>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-medium border ${badgeClass}">${badgeText}</span>
+            </div>
+            <div>
+              <div class="flex justify-between text-xs mb-1.5">
+                <span class="text-slate-300">${k.requests_in_window}/${k.rpm_limit} RPM</span>
+                <span class="${isCooldown ? 'text-amber-400' : 'text-emerald-400'}">${pct}%</span>
+              </div>
+              <div class="w-full bg-slate-800 rounded-full h-1.5">
+                <div class="${barColor} h-1.5 rounded-full transition-all duration-300" style="width: ${pct}%"></div>
+              </div>
+            </div>
+            <p class="text-xs text-slate-500">Total Requests: ${k.total_requests} · Sliding-window active</p>
+          </div>
+        `;
+      }).join('');
+
+      // Render Key Vault Table
+      document.getElementById('vault-table-body').innerHTML = data.keys.map(k => {
+        const isCooldown = k.status === 'COOLDOWN';
+        const badge = isCooldown
+          ? `<span class="px-2.5 py-1 rounded-full text-xs bg-amber-500/15 text-amber-400 border border-amber-500/30">⏱ COOLDOWN ${k.cooldown_remaining_sec}s</span>`
+          : `<span class="px-2.5 py-1 rounded-full text-xs bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">● ACTIVE</span>`;
+        return `
+          <tr class="hover:bg-slate-800/30">
+            <td class="px-5 py-3.5 font-medium text-white">${k.label}</td>
+            <td class="px-5 py-3.5 font-mono text-slate-400">${k.key_masked}</td>
+            <td class="px-5 py-3.5 text-slate-300">${k.requests_in_window} / ${k.rpm_limit} RPM</td>
+            <td class="px-5 py-3.5">${badge}</td>
+            <td class="px-5 py-3.5 text-slate-300">${k.total_requests}</td>
+          </tr>
+        `;
+      }).join('');
+
+      // Render Live Routing Logs
+      document.getElementById('logs-table-body').innerHTML = data.logs.map(l => {
+        const ts = new Date(l.timestamp * 1000).toLocaleTimeString([], { hour12: false });
+        const evBadge = l.event_type === '200_OK' || l.event_type === 'CACHE_HIT'
+          ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+          : 'bg-rose-500/15 text-rose-400 border-rose-500/30';
+        return `
+          <tr class="hover:bg-slate-800/30">
+            <td class="px-5 py-3 text-slate-400">${ts}</td>
+            <td class="px-5 py-3"><span class="px-2 py-0.5 rounded border ${evBadge}">[${l.event_type}]</span></td>
+            <td class="px-5 py-3 text-white">${l.key_label}</td>
+            <td class="px-5 py-3 text-slate-300">${l.status_code}</td>
+            <td class="px-5 py-3 text-cyan-400">${l.latency_ms}ms</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    // Real-time WebSocket Stream with auto-reconnect
+    function connectWebSocket() {
+      const badge = document.getElementById('ws-badge');
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${location.host}/ws/telemetry`);
+
+      ws.onopen = () => {
+        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30';
+        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> WS LIVE · REAL-TIME';
+      };
+
+      ws.onmessage = (event) => {
+        renderTelemetry(JSON.parse(event.data));
+      };
+
+      ws.onclose = () => {
+        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30';
+        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> RECONNECTING...';
+        setTimeout(connectWebSocket, 1500);
+      };
+
+      ws.onerror = () => ws.close();
     }
 
     // Fire a real test request to /v1/ask
@@ -359,15 +374,13 @@
           headers: { 'Content-Type': 'application/json', 'x-proxy-key': 'zerodrop-secret-123' },
           body: JSON.stringify({ prompt: 'Reply with OK in 2 words.' })
         });
-        await fetchTelemetry();
       } finally {
         btn.textContent = '⚡ Test Gateway';
         btn.disabled = false;
       }
     }
 
-    fetchTelemetry();
-    setInterval(fetchTelemetry, 1000);
+    connectWebSocket();
   </script>
 </body>
 </html>
