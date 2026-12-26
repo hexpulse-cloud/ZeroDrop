@@ -129,10 +129,10 @@ ZeroDrop/
 ## Development Roadmap
 
 - [x] **Phase 0:** Architecture design, flowchart, and repository setup
-- [ ] **Phase 1:** Core FastAPI reverse proxy, SQLite key store, and `429` failover
-- [ ] **Phase 2:** Proactive sliding-window rotation, header inspection, and Fernet encryption
-- [ ] **Phase 3:** WebSocket real-time telemetry dashboard
-- [ ] **Phase 4:** Semantic response caching with local embeddings
+- [x] **Phase 1:** Core FastAPI reverseproxyy, SQLite key store, and `429` failover
+- [x] **Phase 2:** Proactive sliding-window rotation, header inspection, and Fernet encryption
+- [x] **Phase 3:** WebSocket real-time telemetry dashboard
+- [x] **Phase 4:** Semantic response caching with local embeddings
 - [ ] **Phase 5:** Multi-provider failover (Gemini → Groq), stress-test suite, and Docker packaging
 
 ---
