@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+import uuid
 from pathlib import Path
 import httpx
 from dotenv import load_dotenv
@@ -28,7 +29,7 @@ GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.s
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="ZeroDrop API Gateway", version="1.3.0")
+app = FastAPI(title="ZeroDrop API Gateway", version="1.4.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 rotator = ProactiveRotator(safety_buffer=SAFETY_BUFFER)
@@ -90,58 +91,22 @@ def build_telemetry_payload() -> dict:
     }
 
 
-@app.on_event("startup")
-def startup_event():
-    global semantic_cache
-    init_db()
-    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
-    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
-    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+def verify_proxy_auth(x_proxy_key: str | None, authorization: str | None):
+    bearer_token = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization.split(" ", 1)[1].strip()
+
+    if x_proxy_key != PROXY_MASTER_KEY and bearer_token != PROXY_MASTER_KEY:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid API key. Provide X-Proxy-Key or Authorization: Bearer <key>.",
+        )
 
 
-class AskRequest(BaseModel):
-    prompt: str
-
-
-@app.get("/", response_class=HTMLResponse)
-def dashboard():
-    html_path = STATIC_DIR / "index.html"
-    if html_path.exists():
-        return html_path.read_text(encoding="utf-8")
-    return "<h2>ZeroDrop API Gateway is online. Visit <a href='/docs'>/docs</a>.</h2>"
-
-
-@app.get("/api/telemetry")
-def telemetry():
-    return build_telemetry_payload()
-
-
-@app.websocket("/ws/telemetry")
-async def telemetry_websocket(websocket: WebSocket):
-    await ws_manager.connect(websocket)
-    try:
-        while True:
-            await websocket.send_json(build_telemetry_payload())
-            await asyncio.sleep(1)
-    except WebSocketDisconnect:
-        ws_manager.disconnect(websocket)
-    except Exception:
-        ws_manager.disconnect(websocket)
-
-
-@app.get("/status")
-def status():
-    return {"models": {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL}, "keys": rotator.get_pool_status()}
-
-
-@app.post("/v1/ask")
-async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
-    if x_proxy_key != PROXY_MASTER_KEY:
-        raise HTTPException(status_code=401, detail="Invalid X-Proxy-Key")
-
+async def _execute_prompt(prompt: str) -> dict:
     if semantic_cache is not None:
         cache_start = time.perf_counter()
-        hit = semantic_cache.lookup(payload.prompt)
+        hit = semantic_cache.lookup(prompt)
         if hit:
             latency_ms = int((time.perf_counter() - cache_start) * 1000)
             log_request("Semantic-Cache", 200, latency_ms, "CACHE_HIT")
@@ -173,7 +138,7 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
                 response = await client.post(
                     url,
                     headers={"x-goog-api-key": key_info["api_key"], "Content-Type": "application/json"},
-                    json={"contents": [{"parts": [{"text": payload.prompt}]}]},
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
                 )
             else:
                 url = "https://api.groq.com/openai/v1/chat/completions"
@@ -182,7 +147,7 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
                     headers={"Authorization": f"Bearer {key_info['api_key']}", "Content-Type": "application/json"},
                     json={
                         "model": GROQ_MODEL,
-                        "messages": [{"role": "user", "content": payload.prompt}],
+                        "messages": [{"role": "user", "content": prompt}],
                     },
                 )
 
@@ -200,7 +165,7 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
                     else data["choices"][0]["message"]["content"]
                 )
                 if semantic_cache is not None:
-                    semantic_cache.store(payload.prompt, text)
+                    semantic_cache.store(prompt, text)
                 return {
                     "provider": provider.upper(),
                     "routed_key": key_info["label"],
@@ -219,3 +184,121 @@ async def ask_ai(payload: AskRequest, x_proxy_key: str = Header(None)):
             raise HTTPException(status_code=response.status_code, detail=response.text)
 
     raise HTTPException(status_code=503, detail="All keys exhausted on this request.")
+
+
+@app.on_event("startup")
+def startup_event():
+    global semantic_cache
+    init_db()
+    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
+    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
+    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+
+
+class AskRequest(BaseModel):
+    prompt: str
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str | None = "zerodrop-auto"
+    messages: list[ChatMessage]
+    temperature: float | None = 0.7
+    stream: bool | None = False
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+    html_path = STATIC_DIR / "index.html"
+    if html_path.exists():
+        return html_path.read_text(encoding="utf-8")
+    return "<h2>ZeroDrop API Gateway is online. Visit <a href='/docs'>/docs</a>.</h2>"
+
+
+@app.get("/health")
+def health():
+    keys = rotator.get_pool_status()
+    return {
+        "status": "ok",
+        "active_keys": sum(1 for k in keys if k["status"] == "ACTIVE"),
+        "cache_ready": semantic_cache is not None,
+    }
+
+
+@app.get("/api/telemetry")
+def telemetry():
+    return build_telemetry_payload()
+
+
+@app.websocket("/ws/telemetry")
+async def telemetry_websocket(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            await websocket.send_json(build_telemetry_payload())
+            await asyncio.sleep(1)
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+
+
+@app.get("/status")
+def status():
+    return {"models": {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL}, "keys": rotator.get_pool_status()}
+
+
+@app.post("/v1/ask")
+async def ask_ai(
+    payload: AskRequest,
+    x_proxy_key: str | None = Header(None),
+    authorization: str | None = Header(None),
+):
+    verify_proxy_auth(x_proxy_key, authorization)
+    return await _execute_prompt(payload.prompt)
+
+
+@app.post("/v1/chat/completions")
+async def openai_chat_completions(
+    payload: ChatCompletionRequest,
+    x_proxy_key: str | None = Header(None),
+    authorization: str | None = Header(None),
+):
+    verify_proxy_auth(x_proxy_key, authorization)
+
+    prompt_text = "\n".join(
+        f"{m.role.upper()}: {m.content}" for m in payload.messages
+    )
+    result = await _execute_prompt(prompt_text)
+    reply_text = result["response"]
+
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": payload.model or "zerodrop-auto",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": reply_text,
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": len(prompt_text.split()),
+            "completion_tokens": len(str(reply_text).split()),
+            "total_tokens": len(prompt_text.split()) + len(str(reply_text).split()),
+        },
+        "zerodrop": {
+            "provider": result["provider"],
+            "routed_key": result["routed_key"],
+            "latency_ms": result["latency_ms"],
+        },
+    }
