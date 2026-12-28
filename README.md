@@ -147,16 +147,16 @@ Open the live dashboard at **`http://127.0.0.1:8000`** (unlock with your `PROXY_
 ### Endpoints
 
 | Method | Endpoint | Auth | Description |
-| :--- | :--- | :---: | :--- |
-| `GET` | `/` | Dashboard Modal | Live Telemetry Dashboard & Key Vault UI |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/` | UI Lock | Live Telemetry Dashboard & Key Vault UI |
 | `GET` | `/health` | Public | Liveness check (`status`, `version`, `cache_ready`) |
-| `GET` | `/status` | Required | Active models and live key pool state |
-| `GET` | `/api/telemetry` | Required | JSON telemetry snapshot (KPIs, keys, recent logs) |
-| `WS` | `/ws/telemetry` | Required | Real-time 1s telemetry WebSocket stream |
-| `POST` | `/api/keys` | Required | Encrypt and add a Gemini or Groq key live |
-| `DELETE` | `/api/keys/{key_id}` | Required | Remove an API key from the vault live |
-| `POST` | `/v1/ask` | Required | Direct prompt completion with failover & cache |
-| `POST` | `/v1/chat/completions` | Required | OpenAI-compatible Chat Completions endpoint |
+| `GET` | `/status` | Protected | Active models and live key pool state |
+| `GET` | `/api/telemetry` | Protected | JSON telemetry snapshot (KPIs, keys, recent logs) |
+| `WS` | `/ws/telemetry` | Protected | Real-time 1s telemetry WebSocket stream |
+| `POST` | `/api/keys` | Protected | Encrypt and add a Gemini or Groq key live |
+| `DELETE` | `/api/keys/{key_id}` | Protected | Remove an API key from the vault live |
+| `POST` | `/v1/ask` | Protected | Direct prompt completion with failover & cache |
+| `POST` | `/v1/chat/completions` | Protected | OpenAI-compatible Chat Completions endpoint |
 
 ### OpenAI SDK Example (Python)
 
