@@ -14,7 +14,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.cache import SemanticCache
-from app.database import init_db, sync_keys_from_env, log_request, get_connection
+from app.database import (
+    init_db,
+    sync_keys_from_env,
+    log_request,
+    get_connection,
+    add_key,
+    delete_key,
+)
 from app.rotator import ProactiveRotator
 
 load_dotenv()
@@ -272,7 +279,8 @@ async def _execute_prompt(prompt: str) -> dict:
                 "response": hit["response"],
             }
 
-    max_attempts = max(1, len(GEMINI_KEYS) + len(GROQ_KEYS))
+    pool_size = len(rotator.get_pool_status())
+    max_attempts = max(1, pool_size, len(GEMINI_KEYS) + len(GROQ_KEYS))
     shared_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
     if shared_client is not None:
         return await _send_with_failover(shared_client, prompt, max_attempts)
@@ -297,6 +305,13 @@ class ChatCompletionRequest(BaseModel):
     stream: bool | None = False
 
 
+class AddKeyRequest(BaseModel):
+    provider: str
+    api_key: str
+    label: str | None = None
+    rpm_limit: int | None = None
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
     html_path = STATIC_DIR / "index.html"
@@ -319,6 +334,59 @@ def health():
 @app.get("/api/telemetry")
 def telemetry():
     return build_telemetry_payload()
+
+
+@app.post("/api/keys")
+async def create_api_key(payload: AddKeyRequest):
+    provider = payload.provider.strip().lower()
+    api_key = payload.api_key.strip()
+
+    if provider not in {"gemini", "groq"}:
+        raise HTTPException(status_code=400, detail="Provider must be 'gemini' or 'groq'.")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="API key cannot be empty.")
+
+    default_rpm = RPM_LIMIT if provider == "gemini" else GROQ_RPM_LIMIT
+    rpm_limit = payload.rpm_limit if payload.rpm_limit and payload.rpm_limit > 0 else default_rpm
+    label = payload.label.strip() if payload.label and payload.label.strip() else None
+
+    try:
+        created = add_key(
+            api_key=api_key,
+            provider=provider,
+            rpm_limit=rpm_limit,
+            label=label,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    if provider == "gemini" and api_key not in GEMINI_KEYS:
+        GEMINI_KEYS.append(api_key)
+    elif provider == "groq" and api_key not in GROQ_KEYS:
+        GROQ_KEYS.append(api_key)
+
+    log_request(created["label"], 201, 0, "KEY_ADDED")
+    await ws_manager.broadcast(build_telemetry_payload())
+
+    return {"status": "added", "key": created}
+
+
+@app.delete("/api/keys/{key_id}")
+async def remove_api_key(key_id: int):
+    removed = delete_key(key_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="API key not found.")
+
+    raw_key = removed.get("api_key")
+    if raw_key in GEMINI_KEYS:
+        GEMINI_KEYS.remove(raw_key)
+    if raw_key in GROQ_KEYS:
+        GROQ_KEYS.remove(raw_key)
+
+    log_request(removed["label"], 200, 0, "KEY_REMOVED")
+    await ws_manager.broadcast(build_telemetry_payload())
+
+    return {"status": "deleted", "id": key_id, "label": removed["label"]}
 
 
 @app.websocket("/ws/telemetry")

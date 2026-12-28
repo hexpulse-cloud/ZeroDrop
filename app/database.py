@@ -73,6 +73,80 @@ def sync_keys_from_env(keys: list[str], provider: str, rpm_limit: int) -> None:
             )
 
 
+def add_key(
+    api_key: str,
+    provider: str = "gemini",
+    rpm_limit: int = 5,
+    label: str | None = None,
+) -> dict:
+    clean_key = api_key.strip()
+    key_hash = hash_key(clean_key)
+    encrypted_key = encrypt_key(clean_key)
+    prefix = "Gemini-Key" if provider == "gemini" else "Groq-Backup"
+
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT id FROM api_keys WHERE key_hash = ?",
+            (key_hash,),
+        ).fetchone()
+        if existing:
+            raise ValueError("This API key is already registered in the vault.")
+
+        if not label:
+            existing_labels = {
+                row["label"]
+                for row in conn.execute(
+                    "SELECT label FROM api_keys WHERE provider = ?",
+                    (provider,),
+                ).fetchall()
+            }
+            idx = len(existing_labels) + 1
+            while f"{prefix}-{idx}" in existing_labels:
+                idx += 1
+            label = f"{prefix}-{idx}"
+
+        cursor = conn.execute(
+            """
+            INSERT INTO api_keys (label, provider, key_hash, api_key, rpm_limit)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (label, provider, key_hash, encrypted_key, rpm_limit),
+        )
+        key_id = cursor.lastrowid
+
+    return {
+        "id": key_id,
+        "label": label,
+        "provider": provider,
+        "rpm_limit": rpm_limit,
+    }
+
+
+def delete_key(key_id: int) -> dict | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, label, provider, api_key FROM api_keys WHERE id = ?",
+            (key_id,),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
+
+    raw_key = row["api_key"]
+    try:
+        from app.security import decrypt_key
+        raw_key = decrypt_key(raw_key)
+    except Exception:
+        pass
+
+    return {
+        "id": row["id"],
+        "label": row["label"],
+        "provider": row["provider"],
+        "api_key": raw_key,
+    }
+
+
 def log_request(key_label: str, status_code: int, latency_ms: int, event_type: str) -> None:
     with get_connection() as conn:
         conn.execute(

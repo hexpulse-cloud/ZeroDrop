@@ -101,7 +101,12 @@
 
       <!-- API Key Pool Cards -->
       <div>
-        <h3 class="text-sm font-semibold text-white mb-3">API Key Pool</h3>
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="text-sm font-semibold text-white">API Key Pool</h3>
+          <button onclick="openAddKeyModal()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition flex items-center gap-1.5 glow-red cursor-pointer">
+            <span>+ Add API Key</span>
+          </button>
+        </div>
         <div id="overview-key-cards" class="grid grid-cols-1 md:grid-cols-3 gap-4"></div>
       </div>
     </section>
@@ -113,15 +118,23 @@
           <h1 class="text-xl font-bold text-white">ZeroDrop — Key Vault & Rate Limits</h1>
           <p class="text-xs text-slate-400 mt-1">Manage, rotate, and failover multi-provider API keys before rate limits hit.</p>
         </div>
-        <span class="px-3 py-1.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-          🛡 Masked & Protected
-        </span>
+        <div class="flex items-center gap-3">
+          <span class="px-3 py-1.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+            🛡 Masked & Protected
+          </span>
+          <button onclick="openAddKeyModal()" class="px-4 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition flex items-center gap-1.5 glow-red cursor-pointer">
+            <span>+ Add API Key</span>
+          </button>
+        </div>
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Key Pool Table -->
         <div class="card lg:col-span-2 overflow-hidden">
-          <div class="px-5 py-4 border-b border-slate-800 font-semibold text-sm text-white">API Key Pool</div>
+          <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <span class="font-semibold text-sm text-white">API Key Pool</span>
+            <span id="vault-key-count" class="text-xs text-slate-400">0 keys stored</span>
+          </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left text-sm">
               <thead class="text-xs uppercase text-slate-400 bg-slate-900/50 border-b border-slate-800">
@@ -131,6 +144,7 @@
                   <th class="px-5 py-3">RPM Usage</th>
                   <th class="px-5 py-3">Status</th>
                   <th class="px-5 py-3">Total Reqs</th>
+                  <th class="px-5 py-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody id="vault-table-body" class="divide-y divide-slate-800/70"></tbody>
@@ -189,13 +203,216 @@
 
   </main>
 
+  <!-- ==================== ADD API KEY MODAL ==================== -->
+  <div id="add-key-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4" onclick="handleModalBackdrop(event)">
+    <div class="card w-full max-w-md p-6 space-y-5 border border-slate-700/80 shadow-2xl">
+      <div class="flex items-start justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span> Add API Key to Vault
+          </h2>
+          <p class="text-xs text-slate-400 mt-1">Keys are Fernet-encrypted at rest and activated immediately.</p>
+        </div>
+        <button onclick="closeAddKeyModal()" class="text-slate-400 hover:text-white text-lg leading-none cursor-pointer">&times;</button>
+      </div>
+
+      <form id="add-key-form" onsubmit="submitAddKey(event)" class="space-y-4">
+        <div>
+          <label for="key-provider" class="block text-xs font-medium text-slate-300 mb-1.5">Provider</label>
+          <select id="key-provider" onchange="onProviderChange()" class="w-full rounded-lg bg-[#0b0e14] border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-cyan-400">
+            <option value="gemini">Google Gemini (Primary Pool)</option>
+            <option value="groq">Groq Cloud (Failover Pool)</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="key-label" class="block text-xs font-medium text-slate-300 mb-1.5">
+            Key Label <span class="text-slate-500 font-normal">(optional — auto-numbered if blank)</span>
+          </label>
+          <input id="key-label" type="text" placeholder="e.g. Gemini-Key-4" class="w-full rounded-lg bg-[#0b0e14] border border-slate-700 px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400" />
+        </div>
+
+        <div>
+          <label for="key-secret" class="block text-xs font-medium text-slate-300 mb-1.5">API Key</label>
+          <div class="relative">
+            <input id="key-secret" type="password" required placeholder="AIzaSy... or gsk_..." class="w-full rounded-lg bg-[#0b0e14] border border-slate-700 px-3 py-2 pr-16 text-sm font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400" />
+            <button type="button" onclick="toggleKeyVisibility()" id="toggle-key-btn" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-cyan-400 cursor-pointer">
+              Show
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label for="key-rpm" class="block text-xs font-medium text-slate-300 mb-1.5">RPM Limit</label>
+          <input id="key-rpm" type="number" min="1" max="1000" value="5" class="w-full rounded-lg bg-[#0b0e14] border border-slate-700 px-3 py-2 text-sm text-white focus:outline-none focus:border-cyan-400" />
+        </div>
+
+        <div id="modal-error" class="hidden rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-400"></div>
+
+        <div class="flex items-center justify-end gap-2.5 pt-2">
+          <button type="button" onclick="closeAddKeyModal()" class="px-4 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer">
+            Cancel
+          </button>
+          <button type="submit" id="save-key-btn" class="px-4 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition glow-red cursor-pointer">
+            Encrypt & Save Key
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 hidden px-4 py-2.5 rounded-lg text-xs font-medium border shadow-xl transition-all"></div>
+
   <script>
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    let toastTimer = null;
+    function showToast(message, isError = false) {
+      const toast = document.getElementById('toast');
+      toast.textContent = message;
+      toast.className = isError
+        ? 'fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-lg text-xs font-medium border shadow-xl bg-rose-950/90 text-rose-300 border-rose-500/40'
+        : 'fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-lg text-xs font-medium border shadow-xl bg-emerald-950/90 text-emerald-300 border-emerald-500/40';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.add('hidden'), 3200);
+    }
+
     // Tab switching
     function switchTab(tab) {
       ['overview', 'vault', 'logs'].forEach(t => {
         document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tab);
         document.getElementById(`tab-${t}`).className = t === tab ? 'py-3 tab-active cursor-pointer' : 'py-3 tab-inactive cursor-pointer';
       });
+    }
+
+    // Modal controls
+    function openAddKeyModal() {
+      const modal = document.getElementById('add-key-modal');
+      document.getElementById('add-key-form').reset();
+      document.getElementById('key-rpm').value = '5';
+      document.getElementById('key-secret').type = 'password';
+      document.getElementById('toggle-key-btn').textContent = 'Show';
+      document.getElementById('modal-error').classList.add('hidden');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      document.getElementById('key-secret').focus();
+    }
+
+    function closeAddKeyModal() {
+      const modal = document.getElementById('add-key-modal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function handleModalBackdrop(event) {
+      if (event.target.id === 'add-key-modal') closeAddKeyModal();
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeAddKeyModal();
+    });
+
+    function onProviderChange() {
+      const provider = document.getElementById('key-provider').value;
+      const rpmInput = document.getElementById('key-rpm');
+      const labelInput = document.getElementById('key-label');
+      if (provider === 'groq') {
+        rpmInput.value = '30';
+        labelInput.placeholder = 'e.g. Groq-Backup-2';
+      } else {
+        rpmInput.value = '5';
+        labelInput.placeholder = 'e.g. Gemini-Key-4';
+      }
+    }
+
+    function toggleKeyVisibility() {
+      const input = document.getElementById('key-secret');
+      const btn = document.getElementById('toggle-key-btn');
+      const isHidden = input.type === 'password';
+      input.type = isHidden ? 'text' : 'password';
+      btn.textContent = isHidden ? 'Hide' : 'Show';
+    }
+
+    async function refreshTelemetryNow() {
+      try {
+        const res = await fetch('/api/telemetry');
+        if (res.ok) renderTelemetry(await res.json());
+      } catch (_) {}
+    }
+
+    async function submitAddKey(event) {
+      event.preventDefault();
+      const errBox = document.getElementById('modal-error');
+      const saveBtn = document.getElementById('save-key-btn');
+      errBox.classList.add('hidden');
+
+      const provider = document.getElementById('key-provider').value;
+      const label = document.getElementById('key-label').value.trim();
+      const apiKey = document.getElementById('key-secret').value.trim();
+      const rpmLimit = parseInt(document.getElementById('key-rpm').value, 10);
+
+      if (!apiKey) {
+        errBox.textContent = 'Please paste a valid API key.';
+        errBox.classList.remove('hidden');
+        return;
+      }
+
+      saveBtn.textContent = 'Encrypting...';
+      saveBtn.disabled = true;
+
+      try {
+        const res = await fetch('/api/keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider,
+            api_key: apiKey,
+            label: label || null,
+            rpm_limit: Number.isFinite(rpmLimit) && rpmLimit > 0 ? rpmLimit : null
+          })
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          errBox.textContent = data.detail || 'Failed to add API key.';
+          errBox.classList.remove('hidden');
+          return;
+        }
+
+        closeAddKeyModal();
+        showToast(`Added ${data.key.label} (${data.key.provider.toUpperCase()}) to encrypted vault.`);
+        await refreshTelemetryNow();
+      } catch (err) {
+        errBox.textContent = 'Network error while saving key.';
+        errBox.classList.remove('hidden');
+      } finally {
+        saveBtn.textContent = 'Encrypt & Save Key';
+        saveBtn.disabled = false;
+      }
+    }
+
+    async function deleteApiKey(keyId, label) {
+      if (!confirm(`Remove "${label}" from the ZeroDrop key vault?`)) return;
+      try {
+        const res = await fetch(`/api/keys/${keyId}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.detail || 'Could not remove key.', true);
+          return;
+        }
+        showToast(`Removed ${label} from vault.`);
+        await refreshTelemetryNow();
+      } catch (_) {
+        showToast('Network error while removing key.', true);
+      }
     }
 
     // Initialize Glowing Dual-Line Chart
@@ -255,6 +472,7 @@
       document.getElementById('kpi-active').textContent = `${data.stats.active_keys} / ${data.keys.length}`;
       document.getElementById('kpi-model').textContent = `Model: ${data.model}`;
       document.getElementById('kpi-latency').textContent = `${data.stats.avg_latency_ms}ms`;
+      document.getElementById('vault-key-count').textContent = `${data.keys.length} key${data.keys.length === 1 ? '' : 's'} stored`;
 
       // Update Chart
       const nowLabel = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -285,8 +503,8 @@
           <div class="card p-5 space-y-3">
             <div class="flex items-start justify-between">
               <div>
-                <h4 class="font-semibold text-white text-sm">${k.label}</h4>
-                <p class="text-xs text-slate-400 font-mono">${k.key_masked}</p>
+                <h4 class="font-semibold text-white text-sm">${escapeHtml(k.label)}</h4>
+                <p class="text-xs text-slate-400 font-mono">${escapeHtml(k.key_masked)}</p>
               </div>
               <span class="px-2.5 py-0.5 rounded-full text-xs font-medium border ${badgeClass}">${badgeText}</span>
             </div>
@@ -310,13 +528,19 @@
         const badge = isCooldown
           ? `<span class="px-2.5 py-1 rounded-full text-xs bg-amber-500/15 text-amber-400 border border-amber-500/30">⏱ COOLDOWN ${k.cooldown_remaining_sec}s</span>`
           : `<span class="px-2.5 py-1 rounded-full text-xs bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">● ACTIVE</span>`;
+        const safeLabel = escapeHtml(k.label);
+        const deleteAction = k.id != null
+          ? `<button onclick="deleteApiKey(${Number(k.id)}, '${safeLabel.replace(/&#39;/g, "\\'")}')" class="px-2.5 py-1 rounded text-xs font-medium text-rose-400 hover:text-white hover:bg-rose-600/80 border border-rose-500/30 transition cursor-pointer">Remove</button>`
+          : `<span class="text-xs text-slate-600">—</span>`;
+
         return `
           <tr class="hover:bg-slate-800/30">
-            <td class="px-5 py-3.5 font-medium text-white">${k.label}</td>
-            <td class="px-5 py-3.5 font-mono text-slate-400">${k.key_masked}</td>
+            <td class="px-5 py-3.5 font-medium text-white">${safeLabel}</td>
+            <td class="px-5 py-3.5 font-mono text-slate-400">${escapeHtml(k.key_masked)}</td>
             <td class="px-5 py-3.5 text-slate-300">${k.requests_in_window} / ${k.rpm_limit} RPM</td>
             <td class="px-5 py-3.5">${badge}</td>
             <td class="px-5 py-3.5 text-slate-300">${k.total_requests}</td>
+            <td class="px-5 py-3.5 text-right">${deleteAction}</td>
           </tr>
         `;
       }).join('');
@@ -324,14 +548,19 @@
       // Render Live Routing Logs
       document.getElementById('logs-table-body').innerHTML = data.logs.map(l => {
         const ts = new Date(l.timestamp * 1000).toLocaleTimeString([], { hour12: false });
-        const evBadge = l.event_type === '200_OK' || l.event_type === 'CACHE_HIT'
-          ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-          : 'bg-rose-500/15 text-rose-400 border-rose-500/30';
+        let evBadge = 'bg-rose-500/15 text-rose-400 border-rose-500/30';
+        if (l.event_type === '200_OK' || l.event_type === 'CACHE_HIT') {
+          evBadge = 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
+        } else if (l.event_type === 'KEY_ADDED') {
+          evBadge = 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30';
+        } else if (l.event_type === 'KEY_REMOVED') {
+          evBadge = 'bg-amber-500/15 text-amber-400 border-amber-500/30';
+        }
         return `
           <tr class="hover:bg-slate-800/30">
             <td class="px-5 py-3 text-slate-400">${ts}</td>
-            <td class="px-5 py-3"><span class="px-2 py-0.5 rounded border ${evBadge}">[${l.event_type}]</span></td>
-            <td class="px-5 py-3 text-white">${l.key_label}</td>
+            <td class="px-5 py-3"><span class="px-2 py-0.5 rounded border ${evBadge}">[${escapeHtml(l.event_type)}]</span></td>
+            <td class="px-5 py-3 text-white">${escapeHtml(l.key_label)}</td>
             <td class="px-5 py-3 text-slate-300">${l.status_code}</td>
             <td class="px-5 py-3 text-cyan-400">${l.latency_ms}ms</td>
           </tr>
