@@ -1,158 +1,196 @@
-# ZeroDrop
+<p align="center">
+  <img src="banner.png" alt="ZeroDrop API Gateway Banner" width="100%" />
+</p>
 
-> A self-healing, multi-provider AI API gateway with predictive key rotation, semantic response caching, and a real-time telemetry dashboard.
+<h1 align="center">ZeroDrop — Self-Healing Multi-Provider AI API Gateway</h1>
 
-![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white)
-![Status](https://img.shields.io/badge/Status-Production%20Ready-brightgreen)
-![License](https://img.shields.io/badge/License-MIT-green)
+<p align="center">
+  <strong>Zero 429 drops. Proactive key rotation. Local semantic caching. Live encrypted Key Vault.</strong>
+</p>
 
----
-
-## Screenshots
-
-### 1. Project Overview & Showcase
-![ZeroDrop Showcase Banner](banner.png)
-
-**ZeroDrop** is a self-healing, multi-provider API gateway built to eliminate `429 Too Many Requests` and upstream `5xx` downtime for AI and LLM applications. It combines dispatch-time key rotation, semantic response caching, multi-provider failover (Gemini -> Groq), and Fernet encryption inside a lightweight asynchronous FastAPI proxy.
-
-### 2. Live Telemetry Dashboard
-![Live Telemetry Dashboard](dashboard.png)
-
-The real-time WebSocket-powered telemetry dashboard monitors gateway health at a glance. It tracks **Total Requests**, **429 Errors (0)**, **Cache Hit Rate**, and **Average Latency**, alongside a live RPM & Proactive Swap graph and status cards for every active, cooling-down, and standby API key.
-
-### 3. Semantic Cache & Live Routing Logs
-![Semantic Cache & Live Routing Logs](logs.png)
-
-Powered by local `all-MiniLM-L6-v2` embeddings with a configurable cosine similarity threshold (default `0.72`), the semantic cache answers recurring or paraphrased queries in milliseconds with zero API cost. The live routing event stream logs every cache hit, proactive key swap, upstream `200 OK` response, and automatic failover in real time.
-
-### 4. Encrypted Key Vault & Rate Limits
-![Encrypted Key Vault](vault.png)
-
-All upstream API keys are encrypted at rest using **Fernet AES-128** and masked in the UI and logs. From the Key Vault view, you can manage multi-provider keys (Gemini, Groq), monitor per-key RPM usage and cooldown timers, and configure the **Proactive Safety Buffer** threshold and automatic failover chain.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v1.5.3-22d3ee?style=flat-square" alt="Version v1.5.3" />
+  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/FastAPI-Async-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Ready" />
+  <img src="https://img.shields.io/badge/License-MIT-f43f5e?style=flat-square" alt="MIT License" />
+</p>
 
 ---
 
-## Overview
+**ZeroDrop** is an open-source, self-healing LLM API gateway and local semantic cache built with **FastAPI**, **SQLite**, and **WebSockets**. It sits between your applications and upstream AI providers (**Google Gemini** + **Groq Cloud**), eliminating `429 Too Many Requests` failures and upstream `5xx` outages through dispatch-time key rotation, automatic cross-provider failover, and sub-5ms semantic cache hits.
 
-Modern web and AI applications depend on external APIs (such as Google Gemini and Groq) that enforce strict **Requests Per Minute (RPM)**, **Tokens Per Minute (TPM)**, and **Requests Per Day (RPD)** limits. When an application relies on a single static API key, hitting a limit triggers `HTTP 429 Too Many Requests` errors or transient `503` overload failures and immediate downtime.
+---
 
-**ZeroDrop** sits between your application and external APIs as a local OpenAI-compatible reverse proxy (`Client App -> ZeroDrop -> External API`). It manages a pool of API keys, tracks usage proactively on dispatch, swaps keys **before** limits are breached, caches semantically similar prompts locally, and automatically fails over to a backup provider, delivering **zero failed requests**.
+## Live Telemetry Dashboard
+
+Real-time WebSocket monitoring (`/ws/telemetry`) with live traffic charts, sliding-window RPM gauges, an encrypted **Key Vault** modal, and a streaming routing log.
+
+![ZeroDrop Telemetry Overview](dashboard.png)
+
+| Key Vault & Live Pool Management | Live Routing Logs & Semantic Cache |
+| :---: | :---: |
+| ![ZeroDrop Key Vault](vault.png) | ![ZeroDrop Live Routing Logs](logs.png) |
 
 ---
 
 ## Key Features
 
-* **Proactive (Predictive) Rotation:** Reserves RPM slots on dispatch with a configurable safety buffer so concurrent bursts distribute evenly across keys before `429` errors occur.
-* **Multi-Provider Failover (429 & 5xx):** Automatically rotates on `429` rate limits and fails over directly from Gemini (`gemini-3.5-flash-lite`) to Groq (`openai/gpt-oss-120b`) on upstream `5xx` or network errors.
-* **Semantic Response Caching:** Uses local vector embeddings (`sentence-transformers`) and cosine similarity (`CACHE_THRESHOLD=0.72` default) to serve repeated or rephrased queries in ~1 ms with zero API quota consumed.
-* **OpenAI-Compatible Endpoint:** Drop-in `/v1/chat/completions` support alongside `/v1/ask` and `/health` for seamless integration with voice assistants (like JARVIS) and standard OpenAI SDKs.
-* **Real-Time Visual Dashboard:** Live WebSocket-powered telemetry UI showing key health (`ACTIVE`, `COOLDOWN`, `STANDBY`), latency metrics, and request routing logs.
-* **Built-in Security:** Encrypts stored API keys at rest (Fernet AES), masks secrets in logs, and enforces constant-time `X-Proxy-Key` / `Bearer` token authentication.
+- **Proactive Dispatch-Time Key Rotation:** Reserves rate-limit slots on dispatch and preemptively rotates keys before reaching upstream RPM limits (configurable `SAFETY_BUFFER` and 60s sliding-window cooldowns).
+- **Multi-Provider Failover (Gemini → Groq):** Automatically retries `429` bursts across healthy keys and fails over to Groq Cloud (`llama-3.3-70b-versatile` or custom model) on upstream `5xx` or network errors.
+- **Local Semantic Cache:** Matches semantically similar prompts locally using cosine similarity (`CACHE_THRESHOLD=0.72`), serving repeated or paraphrased queries in **1–5ms** with zero upstream token cost.
+- **Dashboard Key Vault (v1.5.3):** Add, inspect (masked), and delete Gemini or Groq keys directly from the browser via the **+ Add API Key** modal—Fernet-encrypted at rest and activated immediately without restarting the server.
+- **OpenAI-Compatible API:** Drop-in `/v1/chat/completions` endpoint alongside `/v1/ask`, secured with constant-time `X-Proxy-Key` or `Authorization: Bearer` validation.
+- **Real-Time WebSocket Telemetry:** Live event broadcasting for `200_OK`, `CACHE_HIT`, `FAILOVER_GROQ`, `RATE_LIMIT_SWAP`, `UPSTREAM_5XX_FAILOVER`, `KEY_ADDED`, and `KEY_REMOVED`.
 
 ---
 
-## System Architecture
+## Architecture
 
 ```mermaid
-flowchart TD
-    A[Client App Sends Request] --> B{Valid X-Proxy-Key / Bearer?}
-    B -- No --> C[Return 401 Unauthorized]
-    B -- Yes --> D[Generate Prompt Embedding]
-
-    D --> E{Semantic Cache Hit >= Threshold?}
-    E -- Yes --> F[Return Instant Cache Hit <10ms]
-    E -- No --> G[Select Active Key & Reserve RPM Slot]
-
-    G --> H{Active Key Available?}
-    H -- Yes --> I[Forward to Primary API - Gemini]
-    H -- No --> J[Return 503 Service Busy]
-
-    I --> K{Response Status}
-    K -- 200 OK --> L[Save to Semantic Cache]
-    K -- 429 Rate Limit --> M[Mark Key on Cooldown & Swap Key]
-    K -- 5xx / Network Error --> N[Fail Over to Backup Provider - Groq]
-
-    M --> G
-    N --> O{Groq 200 OK?}
-    O -- Yes --> L
-    O -- No --> J
-
-    L --> P[Broadcast Live Telemetry via WebSocket]
-    P --> Q[Return Response to Client]
+flowchart LR
+    Client["Client App / OpenAI SDK"] -->|X-Proxy-Key / Bearer| Gateway["ZeroDrop Gateway (FastAPI)"]
+    Gateway --> Cache{"Semantic Cache<br/>(Cosine >= 0.72)"}
+    Cache -->|Hit 1-5ms| Client
+    Cache -->|Miss| Rotator["ProactiveRotator<br/>(Safety Buffer + Cooldowns)"]
+    Rotator -->|Primary Pool| Gemini["Google Gemini API"]
+    Rotator -->|429 / 5xx Failover| Groq["Groq Cloud API"]
+    Gateway <--> Vault[("SQLite + Fernet Vault<br/>(zerodrop.db)")]
+    Gateway -->|WebSocket /ws/telemetry| Dashboard["Live Telemetry & Key Vault UI"]
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Configure Environment
+### 1. Clone & Configure Environment
+
 ```bash
 git clone [https://github.com/hexpulse-cloud/ZeroDrop.git](https://github.com/hexpulse-cloud/ZeroDrop.git)
 cd ZeroDrop
 cp .env.example .env
 ```
-Edit `.env` and add your `GEMINI_API_KEYS`, `GROQ_API_KEYS`, and a generated `FERNET_MASTER_KEY`.
 
-### 2. Run with Docker (Recommended)
+Edit `.env` with your proxy key, Fernet encryption key, and initial upstream API keys:
+
 ```bash
-docker compose up -d --build
-```
-Verify the gateway is healthy and open the live dashboard at **`http://127.0.0.1:8000`**:
-```bash
-curl [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health)
+# Generate a Fernet encryption key
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-### 3. API Usage
+### 2. Run Locally (Python / Uvicorn)
 
-**OpenAI-Compatible Chat Completions (`POST /v1/chat/completions`):**
 ```bash
-curl -X POST [http://127.0.0.1:8000/v1/chat/completions](http://127.0.0.1:8000/v1/chat/completions) \
-  -H "Authorization: Bearer zerodrop-secret-123" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "zerodrop-auto",
-    "messages": [{"role": "user", "content": "Explain semantic caching in one sentence."}]
-  }'
+python -m venv venv
+# Windows (PowerShell)
+.\venv\Scripts\Activate.ps1
+# Linux / macOS
+source venv/bin/activate
+
+pip install -r requirements.txt
+python -m uvicorn app.main:app --reload
 ```
 
-**Simple Prompt Endpoint (`POST /v1/ask`):**
+### 3. Run with Docker Compose
+
+```bash
+docker compose up --build -d
+```
+
+Open the live dashboard at **`http://127.0.0.1:8000`** or explore interactive API docs at **`http://127.0.0.1:8000/docs`**.
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PROXY_MASTER_KEY` | `zerodrop-secret-123` | Master auth key for `X-Proxy-Key` / `Authorization: Bearer` |
+| `GEMINI_API_KEYS` | *(empty)* | Comma-separated initial Google Gemini API keys |
+| `GROQ_API_KEYS` | *(empty)* | Comma-separated initial Groq failover API keys |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Upstream Gemini model ID |
+| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Upstream Groq fallback model ID |
+| `RPM_LIMIT` | `5` | Per-key requests-per-minute limit for Gemini keys |
+| `GROQ_RPM_LIMIT` | `30` | Per-key requests-per-minute limit for Groq keys |
+| `SAFETY_BUFFER` | `1` | Preemptive swap headroom subtracted from `RPM_LIMIT` |
+| `CACHE_THRESHOLD` | `0.72` | Cosine similarity threshold for semantic cache hits |
+
+> Additional Gemini and Groq keys can be added or removed at runtime from the **Key Vault** tab or via `/api/keys`.
+
+---
+
+## API Reference
+
+### Endpoints
+
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/` | No | Live Telemetry Dashboard & Key Vault UI |
+| `GET` | `/health` | No | Service health, active keys, and cache status |
+| `GET` | `/status` | No | Active models and live key pool state |
+| `GET` | `/api/telemetry` | No | JSON telemetry snapshot (KPIs, keys, logs) |
+| `WS` | `/ws/telemetry` | No | Real-time telemetry WebSocket stream |
+| `POST` | `/api/keys` | Local | Encrypt and add a Gemini or Groq key live |
+| `DELETE` | `/api/keys/{key_id}` | Local | Remove an API key from the vault live |
+| `POST` | `/v1/ask` | Yes | Direct prompt completion with failover & cache |
+| `POST` | `/v1/chat/completions` | Yes | OpenAI-compatible Chat Completions endpoint |
+
+### OpenAI SDK Example (Python)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="[http://127.0.0.1:8000/v1](http://127.0.0.1:8000/v1)",
+    api_key="zerodrop-secret-123",
+)
+
+response = client.chat.completions.create(
+    model="zerodrop-auto",
+    messages=[{"role": "user", "content": "Explain circuit breakers in one sentence."}],
+)
+
+print(response.choices[0].message.content)
+```
+
+### Direct `/v1/ask` Example (cURL)
+
 ```bash
 curl -X POST [http://127.0.0.1:8000/v1/ask](http://127.0.0.1:8000/v1/ask) \
-  -H "X-Proxy-Key: zerodrop-secret-123" \
   -H "Content-Type: application/json" \
-  -d '{"prompt": "Explain semantic caching in one sentence."}'
+  -H "X-Proxy-Key: zerodrop-secret-123" \
+  -d '{"prompt": "Reply with OK in 2 words."}'
 ```
 
-### 4. Run the Stress & Cache Demo
+### Manage Keys via API
+
 ```bash
-python -u demo_stress.py
+# Add a key dynamically to the encrypted vault
+curl -X POST [http://127.0.0.1:8000/api/keys](http://127.0.0.1:8000/api/keys) \
+  -H "Content-Type: application/json" \
+  -d '{"provider": "gemini", "label": "Gemini-Key-New", "api_key": "YOUR_API_KEY", "rpm_limit": 5}'
+
+# Remove a key by ID
+curl -X DELETE [http://127.0.0.1:8000/api/keys/1](http://127.0.0.1:8000/api/keys/1)
 ```
 
 ---
 
-## Verified Benchmark (`v1.5.2` — Run ID: 9447)
+## Benchmarks & Stress Testing
 
-| Metric | Result |
-| :--- | :--- |
-| **Total Requests Sent** | 15 (10 concurrent burst + 5 repeated semantic cache queries) |
-| **Succeeded / Dropped** | **15 / 15 succeeded (0 dropped)** |
-| **Key Distribution (Phase 1)** | `Gemini-Key-1` (4), `Gemini-Key-2` (4), `Gemini-Key-3` (2) |
-| **Semantic Cache Hits (Phase 2)** | **5 / 5 hits — 1 ms avg latency** (1–2 ms range) |
-| **Total Stress Test Duration** | 14.78 s |
+Run the bundled concurrency and semantic cache benchmark:
 
----
+```bash
+python demo_stress.py
+```
 
-## Tech Stack
+**Verified Stress Test Results (`Run ID 9447` — `stress_test_report.txt`):**
 
-| Layer | Technology | Purpose |
-| :--- | :--- | :--- |
-| **Backend Proxy** | Python, FastAPI, `httpx` | High-speed asynchronous reverse proxy with pooled HTTP connections |
-| **State & Storage** | SQLite | Persistent key pool, usage metrics, cooldowns, and request logs |
-| **Semantic Cache** | `sentence-transformers`, NumPy | Local embeddings (`all-MiniLM-L6-v2`) & cosine similarity |
-| **Live Dashboard** | FastAPI WebSockets, HTML/CSS/JS | Real-time key status cards, timers, and routing logs |
-| **Security** | `cryptography` (Fernet), `.env` | AES key encryption at rest & master proxy authentication |
-| **Deployment** | Docker, Docker Compose | One-command containerized deployment |
+| Phase | Workload | Success Rate | 429 / Dropped | Key Behavior |
+| :--- | :--- | :---: | :---: | :--- |
+| **Phase 1 — Burst Traffic** | Concurrent prompt wave across 3 Gemini keys | **100%** | **0** | Dispatch-time slot reservation spread load cleanly with zero rate-limit failures |
+| **Phase 2 — Paraphrased Burst** | Semantically equivalent follow-up queries | **100%** | **0** | Served directly from `Semantic-Cache` at **~1ms** average latency |
+| **Overall** | **15 / 15 requests** | **100%** | **0** | Zero downtime across concurrent load and cache retrieval |
 
 ---
 
@@ -161,47 +199,25 @@ python -u demo_stress.py
 ```text
 ZeroDrop/
 ├── app/
-│   ├── __init__.py
-│   ├── main.py              # FastAPI server, lifespan, WebSocket telemetry & proxy endpoints
-│   ├── rotator.py           # Predictive rotation & cooldown engine
-│   ├── cache.py             # Local semantic response caching module
-│   ├── database.py          # SQLite schema & encrypted key storage
-│   ├── security.py          # Fernet AES encryption utilities
+│   ├── main.py             # FastAPI gateway, /v1/* & /api/keys routes, WebSocket telemetry
+│   ├── rotator.py          # ProactiveRotator sliding-window load balancer & cooldowns
+│   ├── database.py         # SQLite schema, encrypted key vault CRUD, request logging
+│   ├── security.py         # Fernet encryption/decryption and SHA-256 key hashing
+│   ├── cache.py            # Local embedding semantic cache
 │   └── static/
-│       ├── index.html       # Live telemetry dashboard UI
+│       ├── index.html      # Live Telemetry Dashboard & Key Vault UI
 │       └── hexpulse-logo.jpg
-├── tests/
-│   └── stress_test.py       # Async failover & stress-test script
-├── demo_stress.py           # 2-phase concurrent burst & semantic cache demo
-├── Dockerfile
-├── docker-compose.yml
-├── requirements.txt
-├── .env.example             # Environment variable template
-├── .dockerignore
-├── .gitignore
-├── LICENSE
-└── README.md
+├── tests/                  # Automated test suite
+├── demo_stress.py          # Concurrent burst & semantic cache benchmark script
+├── stress_test_report.txt  # Saved benchmark output
+├── Dockerfile              # Container build definition
+├── docker-compose.yml      # Single-command container deployment
+├── .env.example            # Environment configuration template
+└── requirements.txt        # Python dependencies
 ```
 
 ---
 
-## Development Roadmap
-
-- [x] **Phase 1:** Architecture design, flowchart, and repository setup
-- [x] **Phase 2:** Core FastAPI reverse proxy, SQLite key store, and `429` failover
-- [x] **Phase 3:** Proactive sliding-window rotation, dispatch slot reservation, and Fernet encryption
-- [x] **Phase 4:** WebSocket real-time telemetry dashboard
-- [x] **Phase 5:** Semantic response caching with local embeddings
-- [x] **Phase 6:** Multi-provider failover (Gemini & Groq `5xx`), OpenAI-compatible API, stress-test suite, and Docker packaging
-
----
-
-## Author
-
-**Hari Kumaran T N**
-B.Sc. Artificial Intelligence & Machine Learning
-[GitHub](https://github.com/harikumarannagaraj128-lab) | [LinkedIn](https://www.linkedin.com/in/hari1227)
-
 ## License
 
-This project is licensed under the MIT License.
+Released under the [MIT License](LICENSE). Built by **HexPulse Cloud**.
