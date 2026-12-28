@@ -36,8 +36,9 @@ if not PROXY_MASTER_KEY:
         "PROXY_MASTER_KEY is not set. Define a strong secret in .env before starting ZeroDrop."
     )
 if PROXY_MASTER_KEY == "zerodrop-secret-123":
-    logger.warning(
-        "SECURITY WARNING: PROXY_MASTER_KEY is still using the default value. Change it in .env."
+    raise RuntimeError(
+        "PROXY_MASTER_KEY cannot use the insecure default 'zerodrop-secret-123'. "
+        "Set a unique secret in .env before starting ZeroDrop."
     )
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -70,7 +71,7 @@ async def lifespan(app: FastAPI):
         await app.state.http_client.aclose()
 
 
-app = FastAPI(title="ZeroDrop API Gateway", version="1.6.0", lifespan=lifespan)
+app = FastAPI(title="ZeroDrop API Gateway", version="1.7.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -154,26 +155,81 @@ def verify_proxy_auth(x_proxy_key: str | None, authorization: str | None) -> Non
         )
 
 
+def _build_gemini_payload(
+    prompt: str,
+    messages: list[dict] | None = None,
+    temperature: float | None = None,
+) -> dict:
+    payload: dict = {}
+
+    if messages:
+        system_parts: list[str] = []
+        contents: list[dict] = []
+        for msg in messages:
+            role = (msg.get("role") or "user").strip().lower()
+            content = msg.get("content", "")
+            if role == "system":
+                system_parts.append(content)
+            else:
+                gemini_role = "model" if role == "assistant" else "user"
+                contents.append({"role": gemini_role, "parts": [{"text": content}]})
+
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n".join(system_parts)}]}
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": prompt}]}]
+        payload["contents"] = contents
+    else:
+        payload["contents"] = [{"role": "user", "parts": [{"text": prompt}]}]
+
+    if temperature is not None:
+        payload["generationConfig"] = {"temperature": temperature}
+
+    return payload
+
+
+def _extract_usage(provider: str, data: dict) -> dict:
+    if provider == "gemini":
+        meta = data.get("usageMetadata") or {}
+        prompt_tokens = int(meta.get("promptTokenCount", 0))
+        completion_tokens = int(meta.get("candidatesTokenCount", 0))
+        total_tokens = int(meta.get("totalTokenCount", prompt_tokens + completion_tokens))
+    else:
+        meta = data.get("usage") or {}
+        prompt_tokens = int(meta.get("prompt_tokens", 0))
+        completion_tokens = int(meta.get("completion_tokens", 0))
+        total_tokens = int(meta.get("total_tokens", prompt_tokens + completion_tokens))
+
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
 async def _send_with_failover(
     client: httpx.AsyncClient,
     prompt: str,
     max_attempts: int,
     allow_cache_store: bool = True,
+    messages: list[dict] | None = None,
+    temperature: float | None = None,
 ) -> dict:
     last_detail = "All keys exhausted on this request."
     retryable_statuses = {500, 502, 503, 504}
     retry_5xx_count = 0
     max_5xx_retries = 2
     force_groq_next = False
+    tried_ids: set[int] = set()
 
     for attempt in range(max_attempts):
         if force_groq_next:
-            key_info = await asyncio.to_thread(rotator.get_active_key, "groq")
+            key_info = await asyncio.to_thread(rotator.acquire_key, "groq", tried_ids)
             force_groq_next = False
             if not key_info:
-                key_info = await asyncio.to_thread(rotator.get_active_key)
+                key_info = await asyncio.to_thread(rotator.acquire_key, None, tried_ids)
         else:
-            key_info = await asyncio.to_thread(rotator.get_active_key)
+            key_info = await asyncio.to_thread(rotator.acquire_key, None, tried_ids)
 
         if not key_info:
             raise HTTPException(
@@ -181,29 +237,31 @@ async def _send_with_failover(
                 detail="All Gemini and Groq keys are currently cooling down. Retry shortly.",
             )
 
-        # Reserve slot on dispatch so concurrent bursts distribute across keys
-        await asyncio.to_thread(rotator.record_usage, key_info["id"])
-
+        tried_ids.add(key_info["id"])
         provider = key_info["provider"]
         start = time.perf_counter()
 
         try:
             if provider == "gemini":
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+                body = _build_gemini_payload(prompt, messages=messages, temperature=temperature)
                 response = await client.post(
                     url,
                     headers={"x-goog-api-key": key_info["api_key"], "Content-Type": "application/json"},
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    json=body,
                 )
             else:
                 url = "https://api.groq.com/openai/v1/chat/completions"
+                groq_body: dict = {
+                    "model": GROQ_MODEL,
+                    "messages": messages if messages else [{"role": "user", "content": prompt}],
+                }
+                if temperature is not None:
+                    groq_body["temperature"] = temperature
                 response = await client.post(
                     url,
                     headers={"Authorization": f"Bearer {key_info['api_key']}", "Content-Type": "application/json"},
-                    json={
-                        "model": GROQ_MODEL,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
+                    json=groq_body,
                 )
         except httpx.RequestError as exc:
             latency_ms = int((time.perf_counter() - start) * 1000)
@@ -232,6 +290,7 @@ async def _send_with_failover(
                 if provider == "gemini"
                 else data["choices"][0]["message"]["content"]
             )
+            usage = _extract_usage(provider, data)
             if allow_cache_store and semantic_cache is not None:
                 await asyncio.to_thread(semantic_cache.store, prompt, text)
             return {
@@ -239,6 +298,7 @@ async def _send_with_failover(
                 "routed_key": key_info["label"],
                 "latency_ms": latency_ms,
                 "response": text,
+                "usage": usage,
             }
 
         if response.status_code == 429:
@@ -271,7 +331,12 @@ async def _send_with_failover(
     raise HTTPException(status_code=503, detail=last_detail)
 
 
-async def _execute_prompt(prompt: str, bypass_cache: bool = False) -> dict:
+async def _execute_prompt(
+    prompt: str,
+    bypass_cache: bool = False,
+    messages: list[dict] | None = None,
+    temperature: float | None = None,
+) -> dict:
     if not bypass_cache and semantic_cache is not None:
         cache_start = time.perf_counter()
         hit = await asyncio.to_thread(semantic_cache.lookup, prompt)
@@ -285,6 +350,11 @@ async def _execute_prompt(prompt: str, bypass_cache: bool = False) -> dict:
                 "similarity": hit["similarity"],
                 "latency_ms": latency_ms,
                 "response": hit["response"],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
             }
 
     pool = await asyncio.to_thread(rotator.get_pool_status)
@@ -292,12 +362,22 @@ async def _execute_prompt(prompt: str, bypass_cache: bool = False) -> dict:
     shared_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
     if shared_client is not None:
         return await _send_with_failover(
-            shared_client, prompt, max_attempts, allow_cache_store=not bypass_cache
+            shared_client,
+            prompt,
+            max_attempts,
+            allow_cache_store=not bypass_cache,
+            messages=messages,
+            temperature=temperature,
         )
 
     async with httpx.AsyncClient(timeout=30.0) as fallback_client:
         return await _send_with_failover(
-            fallback_client, prompt, max_attempts, allow_cache_store=not bypass_cache
+            fallback_client,
+            prompt,
+            max_attempts,
+            allow_cache_store=not bypass_cache,
+            messages=messages,
+            temperature=temperature,
         )
 
 
@@ -473,9 +553,22 @@ async def openai_chat_completions(
 ):
     verify_proxy_auth(x_proxy_key, authorization)
 
+    if payload.stream:
+        raise HTTPException(
+            status_code=501,
+            detail="Streaming (stream=true) is not yet supported in ZeroDrop v1.7.0.",
+        )
+
+    messages_list = [{"role": m.role, "content": m.content} for m in payload.messages]
     prompt_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in payload.messages)
     bypass = _should_bypass_cache(payload.bypass_cache, cache_control)
-    result = await _execute_prompt(prompt_text, bypass_cache=bypass)
+
+    result = await _execute_prompt(
+        prompt_text,
+        bypass_cache=bypass,
+        messages=messages_list,
+        temperature=payload.temperature,
+    )
     reply_text = result["response"]
 
     return {
@@ -493,11 +586,7 @@ async def openai_chat_completions(
                 "finish_reason": "stop",
             }
         ],
-        "usage": {
-            "prompt_tokens": len(prompt_text.split()),
-            "completion_tokens": len(str(reply_text).split()),
-            "total_tokens": len(prompt_text.split()) + len(str(reply_text).split()),
-        },
+        "usage": result["usage"],
         "zerodrop": {
             "provider": result["provider"],
             "routed_key": result["routed_key"],

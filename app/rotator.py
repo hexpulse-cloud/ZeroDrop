@@ -44,9 +44,20 @@ class ProactiveRotator:
             (now,),
         )
 
-    def get_active_key(self, preferred_provider: str | None = None) -> dict | None:
+    def acquire_key(
+        self,
+        preferred_provider: str | None = None,
+        exclude_ids: set[int] | None = None,
+    ) -> dict | None:
+        """
+        Atomically selects the best eligible API key and reserves a usage slot
+        inside a single SQLite BEGIN IMMEDIATE transaction.
+        """
         now = time.time()
+        excluded = exclude_ids or set()
+
         with self._lock, get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             self._refresh_windows(conn, now)
 
             if preferred_provider:
@@ -77,8 +88,40 @@ class ProactiveRotator:
                 ).fetchall()
 
             for row in rows:
+                if row["id"] in excluded:
+                    continue
+
                 safe_limit = max(1, row["rpm_limit"] - self.safety_buffer)
                 if row["requests_in_window"] < safe_limit:
+                    if (
+                        row["window_start"] == 0
+                        or (now - row["window_start"]) >= self.window_seconds
+                    ):
+                        new_window_start = now
+                        new_count = 1
+                    else:
+                        new_window_start = row["window_start"]
+                        new_count = row["requests_in_window"] + 1
+
+                    cooldown_until = row["cooldown_until"]
+                    if new_count >= safe_limit:
+                        cooldown_until = max(
+                            cooldown_until, new_window_start + self.window_seconds
+                        )
+
+                    conn.execute(
+                        """
+                        UPDATE api_keys
+                        SET requests_in_window = ?,
+                            window_start = ?,
+                            cooldown_until = ?,
+                            total_requests = total_requests + 1,
+                            last_used = ?
+                        WHERE id = ?
+                        """,
+                        (new_count, new_window_start, cooldown_until, now, row["id"]),
+                    )
+
                     return {
                         "id": row["id"],
                         "label": row["label"],
@@ -88,9 +131,18 @@ class ProactiveRotator:
 
         return None
 
+    def get_active_key(self, preferred_provider: str | None = None) -> dict | None:
+        """Deprecated: use acquire_key() for atomic selection + reservation."""
+        return self.acquire_key(preferred_provider=preferred_provider)
+
     def record_usage(self, key_id: int) -> None:
+        """
+        Kept for backward compatibility. If using acquire_key(), do NOT call
+        record_usage() again or requests will be double-counted.
+        """
         now = time.time()
         with self._lock, get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT rpm_limit, requests_in_window, window_start, cooldown_until
@@ -130,6 +182,7 @@ class ProactiveRotator:
     def mark_rate_limited(self, key_id: int) -> None:
         now = time.time()
         with self._lock, get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 UPDATE api_keys
