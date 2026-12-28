@@ -172,3 +172,4 @@ __marimo__/
 # ZeroDrop Local Database
 *.db
 zerodrop.db
+stress_test_report.txt

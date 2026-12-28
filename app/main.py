@@ -1,7 +1,10 @@
 import asyncio
+import hmac
 import os
+import random
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx
 from dotenv import load_dotenv
@@ -29,11 +32,27 @@ GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.s
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="ZeroDrop API Gateway", version="1.4.0")
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
 rotator = ProactiveRotator(safety_buffer=SAFETY_BUFFER)
 semantic_cache: SemanticCache | None = None
+_groq_rr_index = 0
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global semantic_cache
+    init_db()
+    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
+    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
+    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+    app.state.http_client = httpx.AsyncClient(timeout=30.0)
+    try:
+        yield
+    finally:
+        await app.state.http_client.aclose()
+
+
+app = FastAPI(title="ZeroDrop API Gateway", version="1.5.2", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 class TelemetryManager:
@@ -91,16 +110,150 @@ def build_telemetry_payload() -> dict:
     }
 
 
+def _safe_key_match(provided: str | None) -> bool:
+    if not provided:
+        return False
+    return hmac.compare_digest(
+        provided.encode("utf-8"),
+        PROXY_MASTER_KEY.encode("utf-8"),
+    )
+
+
 def verify_proxy_auth(x_proxy_key: str | None, authorization: str | None):
     bearer_token = None
     if authorization and authorization.lower().startswith("bearer "):
         bearer_token = authorization.split(" ", 1)[1].strip()
 
-    if x_proxy_key != PROXY_MASTER_KEY and bearer_token != PROXY_MASTER_KEY:
+    if not (_safe_key_match(x_proxy_key) or _safe_key_match(bearer_token)):
         raise HTTPException(
             status_code=401,
             detail="Invalid API key. Provide X-Proxy-Key or Authorization: Bearer <key>.",
         )
+
+
+def _next_groq_fallback() -> dict | None:
+    global _groq_rr_index
+    if not GROQ_KEYS:
+        return None
+    idx = _groq_rr_index % len(GROQ_KEYS)
+    _groq_rr_index += 1
+    return {
+        "id": None,
+        "provider": "groq",
+        "api_key": GROQ_KEYS[idx],
+        "label": f"Groq-Fallback-{idx + 1}",
+    }
+
+
+async def _send_with_failover(client: httpx.AsyncClient, prompt: str, max_attempts: int) -> dict:
+    last_detail = "All keys exhausted on this request."
+    retryable_statuses = {500, 502, 503, 504}
+    retry_5xx_count = 0
+    max_5xx_retries = 2
+    force_groq_next = False
+    groq_tried = 0
+
+    for attempt in range(max_attempts):
+        if force_groq_next:
+            key_info = _next_groq_fallback()
+            force_groq_next = False
+            if not key_info:
+                raise HTTPException(status_code=503, detail=last_detail)
+            groq_tried += 1
+        else:
+            key_info = rotator.get_active_key()
+            if not key_info:
+                raise HTTPException(
+                    status_code=503,
+                    detail="All Gemini and Groq keys are currently cooling down. Retry shortly.",
+                )
+            # Reserve slot on dispatch so concurrent bursts distribute across keys
+            rotator.record_usage(key_info["id"])
+
+        provider = key_info["provider"]
+        start = time.perf_counter()
+
+        try:
+            if provider == "gemini":
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+                response = await client.post(
+                    url,
+                    headers={"x-goog-api-key": key_info["api_key"], "Content-Type": "application/json"},
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                )
+            else:
+                url = "https://api.groq.com/openai/v1/chat/completions"
+                response = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {key_info['api_key']}", "Content-Type": "application/json"},
+                    json={
+                        "model": GROQ_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+        except httpx.RequestError as exc:
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            last_detail = f"{provider.upper()} network error: {exc}"
+            retry_5xx_count += 1
+            log_request(key_info["label"], 502, latency_ms, "NETWORK_FAILOVER")
+            await ws_manager.broadcast(build_telemetry_payload())
+            if retry_5xx_count <= max_5xx_retries and attempt + 1 < max_attempts:
+                if provider == "gemini" and GROQ_KEYS and groq_tried < len(GROQ_KEYS):
+                    force_groq_next = True
+                else:
+                    delay = min(1.0 * (2 ** (retry_5xx_count - 1)) + random.uniform(0, 0.25), 4.0)
+                    await asyncio.sleep(delay)
+                continue
+            raise HTTPException(status_code=502, detail=last_detail)
+
+        latency_ms = int((time.perf_counter() - start) * 1000)
+
+        if response.status_code == 200:
+            event = "200_OK" if provider == "gemini" else "FAILOVER_GROQ"
+            log_request(key_info["label"], 200, latency_ms, event)
+            await ws_manager.broadcast(build_telemetry_payload())
+            data = response.json()
+            text = (
+                data["candidates"][0]["content"]["parts"][0]["text"]
+                if provider == "gemini"
+                else data["choices"][0]["message"]["content"]
+            )
+            if semantic_cache is not None:
+                semantic_cache.store(prompt, text)
+            return {
+                "provider": provider.upper(),
+                "routed_key": key_info["label"],
+                "latency_ms": latency_ms,
+                "response": text,
+            }
+
+        if response.status_code == 429:
+            if key_info["id"] is not None:
+                rotator.mark_rate_limited(key_info["id"])
+            last_detail = response.text
+            log_request(key_info["label"], 429, latency_ms, "RATE_LIMIT_SWAP")
+            await ws_manager.broadcast(build_telemetry_payload())
+            continue
+
+        if response.status_code in retryable_statuses:
+            last_detail = response.text
+            retry_5xx_count += 1
+            log_request(key_info["label"], response.status_code, latency_ms, "UPSTREAM_5XX_FAILOVER")
+            await ws_manager.broadcast(build_telemetry_payload())
+            if retry_5xx_count <= max_5xx_retries and attempt + 1 < max_attempts:
+                if provider == "gemini" and GROQ_KEYS and groq_tried < len(GROQ_KEYS):
+                    force_groq_next = True
+                else:
+                    delay = min(1.0 * (2 ** (retry_5xx_count - 1)) + random.uniform(0, 0.25), 4.0)
+                    await asyncio.sleep(delay)
+                continue
+            raise HTTPException(status_code=response.status_code, detail=response.text)
+
+        log_request(key_info["label"], response.status_code, latency_ms, "UPSTREAM_ERROR")
+        await ws_manager.broadcast(build_telemetry_payload())
+        raise HTTPException(status_code=response.status_code, detail=response.text)
+
+    raise HTTPException(status_code=503, detail=last_detail)
 
 
 async def _execute_prompt(prompt: str) -> dict:
@@ -120,79 +273,12 @@ async def _execute_prompt(prompt: str) -> dict:
             }
 
     max_attempts = max(1, len(GEMINI_KEYS) + len(GROQ_KEYS))
+    shared_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
+    if shared_client is not None:
+        return await _send_with_failover(shared_client, prompt, max_attempts)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        for _ in range(max_attempts):
-            key_info = rotator.get_active_key()
-            if not key_info:
-                raise HTTPException(
-                    status_code=503,
-                    detail="All Gemini and Groq keys are currently cooling down. Retry shortly.",
-                )
-
-            provider = key_info["provider"]
-            start = time.perf_counter()
-
-            if provider == "gemini":
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-                response = await client.post(
-                    url,
-                    headers={"x-goog-api-key": key_info["api_key"], "Content-Type": "application/json"},
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                )
-            else:
-                url = "https://api.groq.com/openai/v1/chat/completions"
-                response = await client.post(
-                    url,
-                    headers={"Authorization": f"Bearer {key_info['api_key']}", "Content-Type": "application/json"},
-                    json={
-                        "model": GROQ_MODEL,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                )
-
-            latency_ms = int((time.perf_counter() - start) * 1000)
-
-            if response.status_code == 200:
-                rotator.record_usage(key_info["id"])
-                event = "200_OK" if provider == "gemini" else "FAILOVER_GROQ"
-                log_request(key_info["label"], 200, latency_ms, event)
-                await ws_manager.broadcast(build_telemetry_payload())
-                data = response.json()
-                text = (
-                    data["candidates"][0]["content"]["parts"][0]["text"]
-                    if provider == "gemini"
-                    else data["choices"][0]["message"]["content"]
-                )
-                if semantic_cache is not None:
-                    semantic_cache.store(prompt, text)
-                return {
-                    "provider": provider.upper(),
-                    "routed_key": key_info["label"],
-                    "latency_ms": latency_ms,
-                    "response": text,
-                }
-
-            if response.status_code == 429:
-                rotator.mark_rate_limited(key_info["id"])
-                log_request(key_info["label"], 429, latency_ms, "RATE_LIMIT_SWAP")
-                await ws_manager.broadcast(build_telemetry_payload())
-                continue
-
-            log_request(key_info["label"], response.status_code, latency_ms, "UPSTREAM_ERROR")
-            await ws_manager.broadcast(build_telemetry_payload())
-            raise HTTPException(status_code=response.status_code, detail=response.text)
-
-    raise HTTPException(status_code=503, detail="All keys exhausted on this request.")
-
-
-@app.on_event("startup")
-def startup_event():
-    global semantic_cache
-    init_db()
-    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
-    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
-    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+    async with httpx.AsyncClient(timeout=30.0) as fallback_client:
+        return await _send_with_failover(fallback_client, prompt, max_attempts)
 
 
 class AskRequest(BaseModel):
@@ -224,6 +310,7 @@ def health():
     keys = rotator.get_pool_status()
     return {
         "status": "ok",
+        "version": app.version,
         "active_keys": sum(1 for k in keys if k["status"] == "ACTIVE"),
         "cache_ready": semantic_cache is not None,
     }
@@ -270,9 +357,7 @@ async def openai_chat_completions(
 ):
     verify_proxy_auth(x_proxy_key, authorization)
 
-    prompt_text = "\n".join(
-        f"{m.role.upper()}: {m.content}" for m in payload.messages
-    )
+    prompt_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in payload.messages)
     result = await _execute_prompt(prompt_text)
     reply_text = result["response"]
 
