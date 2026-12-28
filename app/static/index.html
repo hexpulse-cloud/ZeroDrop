@@ -35,10 +35,13 @@
 
     <div class="flex items-center gap-3">
       <span id="ws-badge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
-        <span class="w-2 h-2 rounded-full bg-amber-400"></span> CONNECTING...
+        <span class="w-2 h-2 rounded-full bg-amber-400"></span> LOCKED
       </span>
       <button onclick="testGateway()" id="test-btn" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition flex items-center gap-1.5 cursor-pointer">
         <span>⚡ Test Gateway</span>
+      </button>
+      <button onclick="lockDashboard()" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800/80 hover:bg-slate-700 border border-slate-700/70 text-slate-300 transition cursor-pointer" title="Lock dashboard & clear session key">
+        🔒 Lock
       </button>
       <div class="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800/70 border border-slate-700/60 text-xs text-slate-300">
         <span>hexpulse-cloud</span>
@@ -58,7 +61,6 @@
 
     <!-- ==================== VIEW 1: OVERVIEW ==================== -->
     <section id="view-overview" class="space-y-6">
-      <!-- 4 KPI Cards -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="card p-5">
           <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Requests</p>
@@ -82,7 +84,6 @@
         </div>
       </div>
 
-      <!-- Dual-Line Glowing Chart -->
       <div class="card p-6">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div>
@@ -99,7 +100,6 @@
         </div>
       </div>
 
-      <!-- API Key Pool Cards -->
       <div>
         <div class="flex items-center justify-between mb-3">
           <h3 class="text-sm font-semibold text-white">API Key Pool</h3>
@@ -129,7 +129,6 @@
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <!-- Key Pool Table -->
         <div class="card lg:col-span-2 overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
             <span class="font-semibold text-sm text-white">API Key Pool</span>
@@ -152,7 +151,6 @@
           </div>
         </div>
 
-        <!-- Proactive Safety Buffer Panel -->
         <div class="card p-5 space-y-5">
           <h3 class="text-sm font-semibold text-white flex items-center gap-2">🛡 Proactive Safety Buffer</h3>
           <div>
@@ -202,6 +200,28 @@
     </section>
 
   </main>
+
+  <!-- ==================== UNLOCK DASHBOARD MODAL ==================== -->
+  <div id="auth-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/80 backdrop-blur-md p-4">
+    <div class="card w-full max-w-sm p-6 space-y-5 border border-slate-700/80 shadow-2xl">
+      <div>
+        <h2 class="text-base font-bold text-white flex items-center gap-2">
+          <span>🔒</span> Unlock ZeroDrop Telemetry
+        </h2>
+        <p class="text-xs text-slate-400 mt-1">Enter your <code class="text-cyan-400">PROXY_MASTER_KEY</code> to access live telemetry and the encrypted Key Vault.</p>
+      </div>
+      <form onsubmit="submitAuthKey(event)" class="space-y-4">
+        <div>
+          <label for="auth-master-key" class="block text-xs font-medium text-slate-300 mb-1.5">Master Key</label>
+          <input id="auth-master-key" type="password" required placeholder="Enter PROXY_MASTER_KEY..." class="w-full rounded-lg bg-[#0b0e14] border border-slate-700 px-3 py-2 text-sm font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400" />
+        </div>
+        <div id="auth-error" class="hidden rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-400"></div>
+        <button type="submit" id="unlock-btn" class="w-full px-4 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition glow-red cursor-pointer">
+          Unlock Dashboard
+        </button>
+      </form>
+    </div>
+  </div>
 
   <!-- ==================== ADD API KEY MODAL ==================== -->
   <div id="add-key-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4" onclick="handleModalBackdrop(event)">
@@ -265,6 +285,86 @@
   <div id="toast" class="fixed bottom-5 right-5 z-50 hidden px-4 py-2.5 rounded-lg text-xs font-medium border shadow-xl transition-all"></div>
 
   <script>
+    const AUTH_STORAGE_KEY = 'zerodrop_master_key';
+    let activeSocket = null;
+    let reconnectTimer = null;
+
+    function getMasterKey() {
+      return sessionStorage.getItem(AUTH_STORAGE_KEY) || '';
+    }
+
+    function authHeaders(extra = {}) {
+      return { 'x-proxy-key': getMasterKey(), ...extra };
+    }
+
+    function openAuthModal(errorMessage = '') {
+      const modal = document.getElementById('auth-modal');
+      const errBox = document.getElementById('auth-error');
+      if (errorMessage) {
+        errBox.textContent = errorMessage;
+        errBox.classList.remove('hidden');
+      } else {
+        errBox.classList.add('hidden');
+      }
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      document.getElementById('auth-master-key').focus();
+    }
+
+    function closeAuthModal() {
+      const modal = document.getElementById('auth-modal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function lockDashboard(reason = '') {
+      sessionStorage.removeItem(AUTH_STORAGE_KEY);
+      clearTimeout(reconnectTimer);
+      if (activeSocket) {
+        activeSocket.close();
+        activeSocket = null;
+      }
+      const badge = document.getElementById('ws-badge');
+      badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30';
+      badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> LOCKED';
+      openAuthModal(reason);
+    }
+
+    async function submitAuthKey(event) {
+      event.preventDefault();
+      const input = document.getElementById('auth-master-key');
+      const btn = document.getElementById('unlock-btn');
+      const errBox = document.getElementById('auth-error');
+      const candidate = input.value.trim();
+      if (!candidate) return;
+
+      btn.textContent = 'Verifying...';
+      btn.disabled = true;
+      errBox.classList.add('hidden');
+
+      try {
+        const res = await fetch('/api/telemetry', {
+          headers: { 'x-proxy-key': candidate }
+        });
+        if (!res.ok) {
+          errBox.textContent = 'Invalid PROXY_MASTER_KEY.';
+          errBox.classList.remove('hidden');
+          return;
+        }
+        sessionStorage.setItem(AUTH_STORAGE_KEY, candidate);
+        input.value = '';
+        closeAuthModal();
+        renderTelemetry(await res.json());
+        connectWebSocket();
+      } catch (_) {
+        errBox.textContent = 'Unable to reach ZeroDrop gateway.';
+        errBox.classList.remove('hidden');
+      } finally {
+        btn.textContent = 'Unlock Dashboard';
+        btn.disabled = false;
+      }
+    }
+
     function escapeHtml(value) {
       return String(value ?? '')
         .replace(/&/g, '&amp;')
@@ -285,7 +385,6 @@
       toastTimer = setTimeout(() => toast.classList.add('hidden'), 3200);
     }
 
-    // Tab switching
     function switchTab(tab) {
       ['overview', 'vault', 'logs'].forEach(t => {
         document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tab);
@@ -293,8 +392,11 @@
       });
     }
 
-    // Modal controls
     function openAddKeyModal() {
+      if (!getMasterKey()) {
+        openAuthModal('Unlock the dashboard first.');
+        return;
+      }
       const modal = document.getElementById('add-key-modal');
       document.getElementById('add-key-form').reset();
       document.getElementById('key-rpm').value = '5';
@@ -343,7 +445,11 @@
 
     async function refreshTelemetryNow() {
       try {
-        const res = await fetch('/api/telemetry');
+        const res = await fetch('/api/telemetry', { headers: authHeaders() });
+        if (res.status === 401) {
+          lockDashboard('Session expired. Enter PROXY_MASTER_KEY.');
+          return;
+        }
         if (res.ok) renderTelemetry(await res.json());
       } catch (_) {}
     }
@@ -371,7 +477,7 @@
       try {
         const res = await fetch('/api/keys', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             provider,
             api_key: apiKey,
@@ -379,6 +485,12 @@
             rpm_limit: Number.isFinite(rpmLimit) && rpmLimit > 0 ? rpmLimit : null
           })
         });
+
+        if (res.status === 401) {
+          closeAddKeyModal();
+          lockDashboard('Authentication required.');
+          return;
+        }
 
         const data = await res.json();
         if (!res.ok) {
@@ -390,7 +502,7 @@
         closeAddKeyModal();
         showToast(`Added ${data.key.label} (${data.key.provider.toUpperCase()}) to encrypted vault.`);
         await refreshTelemetryNow();
-      } catch (err) {
+      } catch (_) {
         errBox.textContent = 'Network error while saving key.';
         errBox.classList.remove('hidden');
       } finally {
@@ -402,7 +514,14 @@
     async function deleteApiKey(keyId, label) {
       if (!confirm(`Remove "${label}" from the ZeroDrop key vault?`)) return;
       try {
-        const res = await fetch(`/api/keys/${keyId}`, { method: 'DELETE' });
+        const res = await fetch(`/api/keys/${keyId}`, {
+          method: 'DELETE',
+          headers: authHeaders()
+        });
+        if (res.status === 401) {
+          lockDashboard('Authentication required.');
+          return;
+        }
         const data = await res.json();
         if (!res.ok) {
           showToast(data.detail || 'Could not remove key.', true);
@@ -415,7 +534,6 @@
       }
     }
 
-    // Initialize Glowing Dual-Line Chart
     const ctx = document.getElementById('trafficChart').getContext('2d');
     const cyanGrad = ctx.createLinearGradient(0, 0, 0, 260);
     cyanGrad.addColorStop(0, 'rgba(34, 211, 238, 0.28)');
@@ -466,7 +584,6 @@
     });
 
     function renderTelemetry(data) {
-      // Update KPIs
       document.getElementById('kpi-total').textContent = data.stats.total_requests;
       document.getElementById('kpi-429').textContent = data.stats.errors_429;
       document.getElementById('kpi-active').textContent = `${data.stats.active_keys} / ${data.keys.length}`;
@@ -474,7 +591,6 @@
       document.getElementById('kpi-latency').textContent = `${data.stats.avg_latency_ms}ms`;
       document.getElementById('vault-key-count').textContent = `${data.keys.length} key${data.keys.length === 1 ? '' : 's'} stored`;
 
-      // Update Chart
       const nowLabel = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
       const activeReqs = data.keys.reduce((sum, k) => sum + k.requests_in_window, 0);
       const coolingKeys = data.keys.filter(k => k.status === 'COOLDOWN').length;
@@ -489,7 +605,6 @@
       chart.data.datasets[1].data.push(coolingKeys);
       chart.update('none');
 
-      // Render Overview Key Cards
       document.getElementById('overview-key-cards').innerHTML = data.keys.map(k => {
         const pct = Math.min(100, Math.round((k.requests_in_window / k.rpm_limit) * 100));
         const isCooldown = k.status === 'COOLDOWN';
@@ -522,7 +637,6 @@
         `;
       }).join('');
 
-      // Render Key Vault Table
       document.getElementById('vault-table-body').innerHTML = data.keys.map(k => {
         const isCooldown = k.status === 'COOLDOWN';
         const badge = isCooldown
@@ -545,7 +659,6 @@
         `;
       }).join('');
 
-      // Render Live Routing Logs
       document.getElementById('logs-table-body').innerHTML = data.logs.map(l => {
         const ts = new Date(l.timestamp * 1000).toLocaleTimeString([], { hour12: false });
         let evBadge = 'bg-rose-500/15 text-rose-400 border-rose-500/30';
@@ -568,11 +681,20 @@
       }).join('');
     }
 
-    // Real-time WebSocket Stream with auto-reconnect
     function connectWebSocket() {
+      const key = getMasterKey();
+      if (!key) {
+        openAuthModal();
+        return;
+      }
+
+      clearTimeout(reconnectTimer);
+      if (activeSocket) activeSocket.close();
+
       const badge = document.getElementById('ws-badge');
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${location.host}/ws/telemetry`);
+      const ws = new WebSocket(`${protocol}//${location.host}/ws/telemetry?token=${encodeURIComponent(key)}`);
+      activeSocket = ws;
 
       ws.onopen = () => {
         badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30';
@@ -583,33 +705,48 @@
         renderTelemetry(JSON.parse(event.data));
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        if (event.code === 1008) {
+          lockDashboard('Invalid or expired PROXY_MASTER_KEY.');
+          return;
+        }
+        if (!getMasterKey()) return;
         badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30';
         badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> RECONNECTING...';
-        setTimeout(connectWebSocket, 1500);
+        reconnectTimer = setTimeout(connectWebSocket, 1500);
       };
 
       ws.onerror = () => ws.close();
     }
 
-    // Fire a real test request to /v1/ask
     async function testGateway() {
+      if (!getMasterKey()) {
+        openAuthModal('Unlock the dashboard first.');
+        return;
+      }
       const btn = document.getElementById('test-btn');
       btn.textContent = '⏳ Routing...';
       btn.disabled = true;
       try {
-        await fetch('/v1/ask', {
+        const res = await fetch('/v1/ask', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-proxy-key': 'zerodrop-secret-123' },
+          headers: authHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }),
           body: JSON.stringify({ prompt: 'Reply with OK in 2 words.' })
         });
+        if (res.status === 401) {
+          lockDashboard('Authentication required.');
+        }
       } finally {
         btn.textContent = '⚡ Test Gateway';
         btn.disabled = false;
       }
     }
 
-    connectWebSocket();
+    if (getMasterKey()) {
+      connectWebSocket();
+    } else {
+      openAuthModal();
+    }
   </script>
 </body>
 </html>

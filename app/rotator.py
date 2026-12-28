@@ -44,24 +44,37 @@ class ProactiveRotator:
             (now,),
         )
 
-    def get_active_key(self) -> dict | None:
+    def get_active_key(self, preferred_provider: str | None = None) -> dict | None:
         now = time.time()
         with self._lock, get_connection() as conn:
             self._refresh_windows(conn, now)
-            rows = conn.execute(
-                """
-                SELECT id, label, provider, api_key, rpm_limit, requests_in_window,
-                       window_start, cooldown_until, last_used
-                FROM api_keys
-                WHERE cooldown_until <= ?
-                ORDER BY
-                    CASE WHEN provider = 'gemini' THEN 0 ELSE 1 END,
-                    requests_in_window ASC,
-                    last_used ASC,
-                    id ASC
-                """,
-                (now,),
-            ).fetchall()
+
+            if preferred_provider:
+                rows = conn.execute(
+                    """
+                    SELECT id, label, provider, api_key, rpm_limit, requests_in_window,
+                           window_start, cooldown_until, last_used
+                    FROM api_keys
+                    WHERE provider = ? AND cooldown_until <= ?
+                    ORDER BY requests_in_window ASC, last_used ASC, id ASC
+                    """,
+                    (preferred_provider, now),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, label, provider, api_key, rpm_limit, requests_in_window,
+                           window_start, cooldown_until, last_used
+                    FROM api_keys
+                    WHERE cooldown_until <= ?
+                    ORDER BY
+                        CASE WHEN provider = 'gemini' THEN 0 ELSE 1 END,
+                        requests_in_window ASC,
+                        last_used ASC,
+                        id ASC
+                    """,
+                    (now,),
+                ).fetchall()
 
             for row in rows:
                 safe_limit = max(1, row["rpm_limit"] - self.safety_buffer)

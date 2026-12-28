@@ -1,14 +1,17 @@
 import sqlite3
 import time
 from pathlib import Path
-from app.security import encrypt_key, hash_key
+from app.security import encrypt_key, decrypt_key, hash_key
 
 DB_PATH = Path("zerodrop.db")
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     return conn
 
 
@@ -134,7 +137,6 @@ def delete_key(key_id: int) -> dict | None:
 
     raw_key = row["api_key"]
     try:
-        from app.security import decrypt_key
         raw_key = decrypt_key(raw_key)
     except Exception:
         pass

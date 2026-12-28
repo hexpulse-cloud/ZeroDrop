@@ -169,7 +169,11 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# ZeroDrop Local Database
+# ZeroDrop Local Database & WAL sidecars
 *.db
+*.db-wal
+*.db-shm
 zerodrop.db
+zerodrop.db-wal
+zerodrop.db-shm
 stress_test_report.txt

@@ -1,14 +1,16 @@
 import asyncio
 import hmac
+import logging
 import os
 import random
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -26,31 +28,41 @@ from app.rotator import ProactiveRotator
 
 load_dotenv()
 
-PROXY_MASTER_KEY = os.getenv("PROXY_MASTER_KEY", "zerodrop-secret-123")
+logger = logging.getLogger("zerodrop")
+
+PROXY_MASTER_KEY = os.getenv("PROXY_MASTER_KEY", "").strip()
+if not PROXY_MASTER_KEY:
+    raise RuntimeError(
+        "PROXY_MASTER_KEY is not set. Define a strong secret in .env before starting ZeroDrop."
+    )
+if PROXY_MASTER_KEY == "zerodrop-secret-123":
+    logger.warning(
+        "SECURITY WARNING: PROXY_MASTER_KEY is still using the default value. Change it in .env."
+    )
+
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 RPM_LIMIT = int(os.getenv("RPM_LIMIT", "5"))
 GROQ_RPM_LIMIT = int(os.getenv("GROQ_RPM_LIMIT", "30"))
 SAFETY_BUFFER = int(os.getenv("SAFETY_BUFFER", "1"))
-CACHE_THRESHOLD = float(os.getenv("CACHE_THRESHOLD", "0.72"))
+CACHE_THRESHOLD = float(os.getenv("CACHE_THRESHOLD", "0.90"))
 
-GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEYS", "").split(",") if k.strip()]
-GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
+_ENV_GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEYS", "").split(",") if k.strip()]
+_ENV_GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEYS", "").split(",") if k.strip()]
 
 STATIC_DIR = Path(__file__).parent / "static"
 
 rotator = ProactiveRotator(safety_buffer=SAFETY_BUFFER)
 semantic_cache: SemanticCache | None = None
-_groq_rr_index = 0
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global semantic_cache
-    init_db()
-    sync_keys_from_env(GEMINI_KEYS, provider="gemini", rpm_limit=RPM_LIMIT)
-    sync_keys_from_env(GROQ_KEYS, provider="groq", rpm_limit=GROQ_RPM_LIMIT)
-    semantic_cache = SemanticCache(threshold=CACHE_THRESHOLD)
+    await asyncio.to_thread(init_db)
+    await asyncio.to_thread(sync_keys_from_env, _ENV_GEMINI_KEYS, "gemini", RPM_LIMIT)
+    await asyncio.to_thread(sync_keys_from_env, _ENV_GROQ_KEYS, "groq", GROQ_RPM_LIMIT)
+    semantic_cache = await asyncio.to_thread(SemanticCache, CACHE_THRESHOLD)
     app.state.http_client = httpx.AsyncClient(timeout=30.0)
     try:
         yield
@@ -58,7 +70,7 @@ async def lifespan(app: FastAPI):
         await app.state.http_client.aclose()
 
 
-app = FastAPI(title="ZeroDrop API Gateway", version="1.5.2", lifespan=lifespan)
+app = FastAPI(title="ZeroDrop API Gateway", version="1.6.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -88,7 +100,7 @@ class TelemetryManager:
 ws_manager = TelemetryManager()
 
 
-def build_telemetry_payload() -> dict:
+def _build_telemetry_payload_sync() -> dict:
     keys = rotator.get_pool_status()
     active_keys = sum(1 for k in keys if k["status"] == "ACTIVE")
 
@@ -117,6 +129,10 @@ def build_telemetry_payload() -> dict:
     }
 
 
+async def build_telemetry_payload() -> dict:
+    return await asyncio.to_thread(_build_telemetry_payload_sync)
+
+
 def _safe_key_match(provided: str | None) -> bool:
     if not provided:
         return False
@@ -126,7 +142,7 @@ def _safe_key_match(provided: str | None) -> bool:
     )
 
 
-def verify_proxy_auth(x_proxy_key: str | None, authorization: str | None):
+def verify_proxy_auth(x_proxy_key: str | None, authorization: str | None) -> None:
     bearer_token = None
     if authorization and authorization.lower().startswith("bearer "):
         bearer_token = authorization.split(" ", 1)[1].strip()
@@ -138,44 +154,35 @@ def verify_proxy_auth(x_proxy_key: str | None, authorization: str | None):
         )
 
 
-def _next_groq_fallback() -> dict | None:
-    global _groq_rr_index
-    if not GROQ_KEYS:
-        return None
-    idx = _groq_rr_index % len(GROQ_KEYS)
-    _groq_rr_index += 1
-    return {
-        "id": None,
-        "provider": "groq",
-        "api_key": GROQ_KEYS[idx],
-        "label": f"Groq-Fallback-{idx + 1}",
-    }
-
-
-async def _send_with_failover(client: httpx.AsyncClient, prompt: str, max_attempts: int) -> dict:
+async def _send_with_failover(
+    client: httpx.AsyncClient,
+    prompt: str,
+    max_attempts: int,
+    allow_cache_store: bool = True,
+) -> dict:
     last_detail = "All keys exhausted on this request."
     retryable_statuses = {500, 502, 503, 504}
     retry_5xx_count = 0
     max_5xx_retries = 2
     force_groq_next = False
-    groq_tried = 0
 
     for attempt in range(max_attempts):
         if force_groq_next:
-            key_info = _next_groq_fallback()
+            key_info = await asyncio.to_thread(rotator.get_active_key, "groq")
             force_groq_next = False
             if not key_info:
-                raise HTTPException(status_code=503, detail=last_detail)
-            groq_tried += 1
+                key_info = await asyncio.to_thread(rotator.get_active_key)
         else:
-            key_info = rotator.get_active_key()
-            if not key_info:
-                raise HTTPException(
-                    status_code=503,
-                    detail="All Gemini and Groq keys are currently cooling down. Retry shortly.",
-                )
-            # Reserve slot on dispatch so concurrent bursts distribute across keys
-            rotator.record_usage(key_info["id"])
+            key_info = await asyncio.to_thread(rotator.get_active_key)
+
+        if not key_info:
+            raise HTTPException(
+                status_code=503,
+                detail="All Gemini and Groq keys are currently cooling down. Retry shortly.",
+            )
+
+        # Reserve slot on dispatch so concurrent bursts distribute across keys
+        await asyncio.to_thread(rotator.record_usage, key_info["id"])
 
         provider = key_info["provider"]
         start = time.perf_counter()
@@ -202,10 +209,10 @@ async def _send_with_failover(client: httpx.AsyncClient, prompt: str, max_attemp
             latency_ms = int((time.perf_counter() - start) * 1000)
             last_detail = f"{provider.upper()} network error: {exc}"
             retry_5xx_count += 1
-            log_request(key_info["label"], 502, latency_ms, "NETWORK_FAILOVER")
-            await ws_manager.broadcast(build_telemetry_payload())
+            await asyncio.to_thread(log_request, key_info["label"], 502, latency_ms, "NETWORK_FAILOVER")
+            await ws_manager.broadcast(await build_telemetry_payload())
             if retry_5xx_count <= max_5xx_retries and attempt + 1 < max_attempts:
-                if provider == "gemini" and GROQ_KEYS and groq_tried < len(GROQ_KEYS):
+                if provider == "gemini":
                     force_groq_next = True
                 else:
                     delay = min(1.0 * (2 ** (retry_5xx_count - 1)) + random.uniform(0, 0.25), 4.0)
@@ -217,16 +224,16 @@ async def _send_with_failover(client: httpx.AsyncClient, prompt: str, max_attemp
 
         if response.status_code == 200:
             event = "200_OK" if provider == "gemini" else "FAILOVER_GROQ"
-            log_request(key_info["label"], 200, latency_ms, event)
-            await ws_manager.broadcast(build_telemetry_payload())
+            await asyncio.to_thread(log_request, key_info["label"], 200, latency_ms, event)
+            await ws_manager.broadcast(await build_telemetry_payload())
             data = response.json()
             text = (
                 data["candidates"][0]["content"]["parts"][0]["text"]
                 if provider == "gemini"
                 else data["choices"][0]["message"]["content"]
             )
-            if semantic_cache is not None:
-                semantic_cache.store(prompt, text)
+            if allow_cache_store and semantic_cache is not None:
+                await asyncio.to_thread(semantic_cache.store, prompt, text)
             return {
                 "provider": provider.upper(),
                 "routed_key": key_info["label"],
@@ -235,20 +242,21 @@ async def _send_with_failover(client: httpx.AsyncClient, prompt: str, max_attemp
             }
 
         if response.status_code == 429:
-            if key_info["id"] is not None:
-                rotator.mark_rate_limited(key_info["id"])
+            await asyncio.to_thread(rotator.mark_rate_limited, key_info["id"])
             last_detail = response.text
-            log_request(key_info["label"], 429, latency_ms, "RATE_LIMIT_SWAP")
-            await ws_manager.broadcast(build_telemetry_payload())
+            await asyncio.to_thread(log_request, key_info["label"], 429, latency_ms, "RATE_LIMIT_SWAP")
+            await ws_manager.broadcast(await build_telemetry_payload())
             continue
 
         if response.status_code in retryable_statuses:
             last_detail = response.text
             retry_5xx_count += 1
-            log_request(key_info["label"], response.status_code, latency_ms, "UPSTREAM_5XX_FAILOVER")
-            await ws_manager.broadcast(build_telemetry_payload())
+            await asyncio.to_thread(
+                log_request, key_info["label"], response.status_code, latency_ms, "UPSTREAM_5XX_FAILOVER"
+            )
+            await ws_manager.broadcast(await build_telemetry_payload())
             if retry_5xx_count <= max_5xx_retries and attempt + 1 < max_attempts:
-                if provider == "gemini" and GROQ_KEYS and groq_tried < len(GROQ_KEYS):
+                if provider == "gemini":
                     force_groq_next = True
                 else:
                     delay = min(1.0 * (2 ** (retry_5xx_count - 1)) + random.uniform(0, 0.25), 4.0)
@@ -256,21 +264,21 @@ async def _send_with_failover(client: httpx.AsyncClient, prompt: str, max_attemp
                 continue
             raise HTTPException(status_code=response.status_code, detail=response.text)
 
-        log_request(key_info["label"], response.status_code, latency_ms, "UPSTREAM_ERROR")
-        await ws_manager.broadcast(build_telemetry_payload())
+        await asyncio.to_thread(log_request, key_info["label"], response.status_code, latency_ms, "UPSTREAM_ERROR")
+        await ws_manager.broadcast(await build_telemetry_payload())
         raise HTTPException(status_code=response.status_code, detail=response.text)
 
     raise HTTPException(status_code=503, detail=last_detail)
 
 
-async def _execute_prompt(prompt: str) -> dict:
-    if semantic_cache is not None:
+async def _execute_prompt(prompt: str, bypass_cache: bool = False) -> dict:
+    if not bypass_cache and semantic_cache is not None:
         cache_start = time.perf_counter()
-        hit = semantic_cache.lookup(prompt)
+        hit = await asyncio.to_thread(semantic_cache.lookup, prompt)
         if hit:
             latency_ms = int((time.perf_counter() - cache_start) * 1000)
-            log_request("Semantic-Cache", 200, latency_ms, "CACHE_HIT")
-            await ws_manager.broadcast(build_telemetry_payload())
+            await asyncio.to_thread(log_request, "Semantic-Cache", 200, latency_ms, "CACHE_HIT")
+            await ws_manager.broadcast(await build_telemetry_payload())
             return {
                 "provider": "CACHE",
                 "routed_key": "Semantic-Cache",
@@ -279,18 +287,31 @@ async def _execute_prompt(prompt: str) -> dict:
                 "response": hit["response"],
             }
 
-    pool_size = len(rotator.get_pool_status())
-    max_attempts = max(1, pool_size, len(GEMINI_KEYS) + len(GROQ_KEYS))
+    pool = await asyncio.to_thread(rotator.get_pool_status)
+    max_attempts = max(1, len(pool))
     shared_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
     if shared_client is not None:
-        return await _send_with_failover(shared_client, prompt, max_attempts)
+        return await _send_with_failover(
+            shared_client, prompt, max_attempts, allow_cache_store=not bypass_cache
+        )
 
     async with httpx.AsyncClient(timeout=30.0) as fallback_client:
-        return await _send_with_failover(fallback_client, prompt, max_attempts)
+        return await _send_with_failover(
+            fallback_client, prompt, max_attempts, allow_cache_store=not bypass_cache
+        )
+
+
+def _should_bypass_cache(flag: bool | None, cache_control: str | None) -> bool:
+    if flag:
+        return True
+    if cache_control and "no-cache" in cache_control.lower():
+        return True
+    return False
 
 
 class AskRequest(BaseModel):
     prompt: str
+    bypass_cache: bool | None = False
 
 
 class ChatMessage(BaseModel):
@@ -303,6 +324,7 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage]
     temperature: float | None = 0.7
     stream: bool | None = False
+    bypass_cache: bool | None = False
 
 
 class AddKeyRequest(BaseModel):
@@ -321,23 +343,31 @@ def dashboard():
 
 
 @app.get("/health")
-def health():
-    keys = rotator.get_pool_status()
+async def health():
     return {
         "status": "ok",
         "version": app.version,
-        "active_keys": sum(1 for k in keys if k["status"] == "ACTIVE"),
         "cache_ready": semantic_cache is not None,
     }
 
 
 @app.get("/api/telemetry")
-def telemetry():
-    return build_telemetry_payload()
+async def telemetry(
+    x_proxy_key: str | None = Header(None),
+    authorization: str | None = Header(None),
+):
+    verify_proxy_auth(x_proxy_key, authorization)
+    return await build_telemetry_payload()
 
 
 @app.post("/api/keys")
-async def create_api_key(payload: AddKeyRequest):
+async def create_api_key(
+    payload: AddKeyRequest,
+    x_proxy_key: str | None = Header(None),
+    authorization: str | None = Header(None),
+):
+    verify_proxy_auth(x_proxy_key, authorization)
+
     provider = payload.provider.strip().lower()
     api_key = payload.api_key.strip()
 
@@ -351,50 +381,60 @@ async def create_api_key(payload: AddKeyRequest):
     label = payload.label.strip() if payload.label and payload.label.strip() else None
 
     try:
-        created = add_key(
-            api_key=api_key,
-            provider=provider,
-            rpm_limit=rpm_limit,
-            label=label,
+        created = await asyncio.to_thread(
+            add_key,
+            api_key,
+            provider,
+            rpm_limit,
+            label,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
-    if provider == "gemini" and api_key not in GEMINI_KEYS:
-        GEMINI_KEYS.append(api_key)
-    elif provider == "groq" and api_key not in GROQ_KEYS:
-        GROQ_KEYS.append(api_key)
-
-    log_request(created["label"], 201, 0, "KEY_ADDED")
-    await ws_manager.broadcast(build_telemetry_payload())
+    await asyncio.to_thread(log_request, created["label"], 201, 0, "KEY_ADDED")
+    await ws_manager.broadcast(await build_telemetry_payload())
 
     return {"status": "added", "key": created}
 
 
 @app.delete("/api/keys/{key_id}")
-async def remove_api_key(key_id: int):
-    removed = delete_key(key_id)
+async def remove_api_key(
+    key_id: int,
+    x_proxy_key: str | None = Header(None),
+    authorization: str | None = Header(None),
+):
+    verify_proxy_auth(x_proxy_key, authorization)
+
+    removed = await asyncio.to_thread(delete_key, key_id)
     if not removed:
         raise HTTPException(status_code=404, detail="API key not found.")
 
-    raw_key = removed.get("api_key")
-    if raw_key in GEMINI_KEYS:
-        GEMINI_KEYS.remove(raw_key)
-    if raw_key in GROQ_KEYS:
-        GROQ_KEYS.remove(raw_key)
-
-    log_request(removed["label"], 200, 0, "KEY_REMOVED")
-    await ws_manager.broadcast(build_telemetry_payload())
+    await asyncio.to_thread(log_request, removed["label"], 200, 0, "KEY_REMOVED")
+    await ws_manager.broadcast(await build_telemetry_payload())
 
     return {"status": "deleted", "id": key_id, "label": removed["label"]}
 
 
 @app.websocket("/ws/telemetry")
-async def telemetry_websocket(websocket: WebSocket):
+async def telemetry_websocket(
+    websocket: WebSocket,
+    token: str | None = Query(None),
+):
+    header_key = websocket.headers.get("x-proxy-key")
+    auth_header = websocket.headers.get("authorization")
+    bearer_token = None
+    if auth_header and auth_header.lower().startswith("bearer "):
+        bearer_token = auth_header.split(" ", 1)[1].strip()
+
+    if not (_safe_key_match(token) or _safe_key_match(header_key) or _safe_key_match(bearer_token)):
+        await websocket.accept()
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
+
     await ws_manager.connect(websocket)
     try:
         while True:
-            await websocket.send_json(build_telemetry_payload())
+            await websocket.send_json(await build_telemetry_payload())
             await asyncio.sleep(1)
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
@@ -403,8 +443,13 @@ async def telemetry_websocket(websocket: WebSocket):
 
 
 @app.get("/status")
-def status():
-    return {"models": {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL}, "keys": rotator.get_pool_status()}
+async def status(
+    x_proxy_key: str | None = Header(None),
+    authorization: str | None = Header(None),
+):
+    verify_proxy_auth(x_proxy_key, authorization)
+    keys = await asyncio.to_thread(rotator.get_pool_status)
+    return {"models": {"gemini": GEMINI_MODEL, "groq": GROQ_MODEL}, "keys": keys}
 
 
 @app.post("/v1/ask")
@@ -412,9 +457,11 @@ async def ask_ai(
     payload: AskRequest,
     x_proxy_key: str | None = Header(None),
     authorization: str | None = Header(None),
+    cache_control: str | None = Header(None),
 ):
     verify_proxy_auth(x_proxy_key, authorization)
-    return await _execute_prompt(payload.prompt)
+    bypass = _should_bypass_cache(payload.bypass_cache, cache_control)
+    return await _execute_prompt(payload.prompt, bypass_cache=bypass)
 
 
 @app.post("/v1/chat/completions")
@@ -422,11 +469,13 @@ async def openai_chat_completions(
     payload: ChatCompletionRequest,
     x_proxy_key: str | None = Header(None),
     authorization: str | None = Header(None),
+    cache_control: str | None = Header(None),
 ):
     verify_proxy_auth(x_proxy_key, authorization)
 
     prompt_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in payload.messages)
-    result = await _execute_prompt(prompt_text)
+    bypass = _should_bypass_cache(payload.bypass_cache, cache_control)
+    result = await _execute_prompt(prompt_text, bypass_cache=bypass)
     reply_text = result["response"]
 
     return {
